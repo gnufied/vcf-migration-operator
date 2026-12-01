@@ -197,7 +197,8 @@ type VmwareCloudFoundationMigrationSpec struct {
 	NodeMigration *NodeMigrationSpec `json:"nodeMigration,omitempty"`
 
 	// storage configures CNS volume data migration. It can only be set when
-	// migrateStorage is true.
+	// migrateStorage is true. Updates can change storage only before startTime
+	// is set and when both the old and new states are Pending or Planning.
 	// +optional
 	Storage *StorageMigrationSpec `json:"storage,omitempty"`
 }
@@ -1132,6 +1133,7 @@ const (
 // "openshift-vcf-migration" namespace.
 // +kubebuilder:validation:XValidation:rule="has(self.spec.failureDomainMappings) || size(self.spec.failureDomains) == 1 || (has(self.status) && has(self.status.failureDomainMappings) && size(self.status.failureDomainMappings) > 0)",message="failureDomainMappings is required when more than one failureDomain is defined until effective mappings are recorded"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.startTime) || !has(self.spec.migrateStorage) || !self.spec.migrateStorage || (has(oldSelf.spec.migrateStorage) && oldSelf.spec.migrateStorage)",message="migrateStorage cannot be enabled after the migration has started"
+// +kubebuilder:validation:XValidation:rule="((!has(oldSelf.status) || !has(oldSelf.status.startTime)) && oldSelf.spec.state in ['Pending', 'Planning'] && self.spec.state in ['Pending', 'Planning']) || (has(self.spec.storage) == has(oldSelf.spec.storage) && (!has(self.spec.storage) || self.spec.storage == oldSelf.spec.storage))",fieldPath=".spec.storage",message="storage can only be changed before migration starts and while both the old and new states are Pending or Planning"
 type VmwareCloudFoundationMigration struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
