@@ -495,7 +495,8 @@ spec:
               storage:
                 description: |-
                   storage configures CNS volume data migration. It can only be set when
-                  migrateStorage is true.
+                  migrateStorage is true. Updates can change storage only before startTime
+                  is set and when both the old and new states are Pending or Planning.
                 properties:
                   dataMigrationStrategy:
                     default: Auto
@@ -2048,6 +2049,13 @@ spec:
         - message: migrateStorage cannot be enabled after the migration has started
           rule: '!has(oldSelf.status) || !has(oldSelf.status.startTime) || !has(self.spec.migrateStorage)
             || !self.spec.migrateStorage || (has(oldSelf.spec.migrateStorage) && oldSelf.spec.migrateStorage)'
+        - fieldPath: .spec.storage
+          message: storage can only be changed before migration starts and while both
+            the old and new states are Pending or Planning
+          rule: ((!has(oldSelf.status) || !has(oldSelf.status.startTime)) && oldSelf.spec.state
+            in ['Pending', 'Planning'] && self.spec.state in ['Pending', 'Planning'])
+            || (has(self.spec.storage) == has(oldSelf.spec.storage) && (!has(self.spec.storage)
+            || self.spec.storage == oldSelf.spec.storage))
     served: true
     storage: true
     subresources:

@@ -151,6 +151,86 @@ var _ = Describe("Storage planning against the API server", func() {
 		})
 	})
 
+	Context("spec.storage validation", func() {
+		It("allows editing storage in Pending and in Planning before start", func() {
+			_, m := planningFixture(GinkgoT())
+			m.Spec.State = migrationv1alpha1.MigrationStatePending
+			m.Spec.Storage = nil
+			createMigration(m)
+
+			m.Spec.Storage = &migrationv1alpha1.StorageMigrationSpec{DataMigrationStrategy: migrationv1alpha1.VolumeDataMigrationStrategyRsync}
+			Expect(k8sClient.Update(ctx, m)).To(Succeed())
+
+			m.Spec.State = migrationv1alpha1.MigrationStatePlanning
+			m.Spec.Storage.DataMigrationStrategy = migrationv1alpha1.VolumeDataMigrationStrategyAuto
+			Expect(k8sClient.Update(ctx, m)).To(Succeed())
+
+			m.Spec.Storage = nil
+			Expect(k8sClient.Update(ctx, m)).To(Succeed())
+		})
+
+		Context("outside the editable states", func() {
+			var (
+				running  = migrationv1alpha1.MigrationStateRunning
+				planning = migrationv1alpha1.MigrationStatePlanning
+				paused   = migrationv1alpha1.MigrationStatePaused
+				auto     = &migrationv1alpha1.StorageMigrationSpec{DataMigrationStrategy: migrationv1alpha1.VolumeDataMigrationStrategyAuto}
+				rsync    = &migrationv1alpha1.StorageMigrationSpec{DataMigrationStrategy: migrationv1alpha1.VolumeDataMigrationStrategyRsync}
+				mapped   = &migrationv1alpha1.StorageMigrationSpec{
+					DataMigrationStrategy: migrationv1alpha1.VolumeDataMigrationStrategyAuto,
+					StorageClassMapping:   []migrationv1alpha1.StorageClassMapping{{Source: "thin-csi", Target: "target-csi"}},
+				}
+			)
+
+			DescribeTable("rejects storage changes",
+				func(oldState, newState migrationv1alpha1.MigrationState, oldStorage, newStorage *migrationv1alpha1.StorageMigrationSpec) {
+					_, m := planningFixture(GinkgoT())
+					m.Spec.State = oldState
+					m.Spec.Storage = oldStorage.DeepCopy()
+					createMigration(m)
+
+					m.Spec.State = newState
+					m.Spec.Storage = newStorage.DeepCopy()
+					expectStorageUpdateRejected(m)
+				},
+				Entry("while switching to Running", planning, running, auto, rsync),
+				Entry("while switching back to Planning", running, planning, auto, rsync),
+				Entry("while switching to Paused", running, paused, auto, rsync),
+				Entry("while remaining Paused", paused, paused, auto, rsync),
+				Entry("when adding storage in Running", running, running, nil, auto),
+				Entry("when removing storage in Running", running, running, auto, nil),
+				Entry("when changing the storage class mapping in Running", running, running, auto, mapped),
+			)
+		})
+
+		It("allows edits after returning to Planning in a separate update before start", func() {
+			_, m := planningFixture(GinkgoT())
+			m.Spec.State = migrationv1alpha1.MigrationStateRunning
+			createMigration(m)
+
+			m.Spec.State = migrationv1alpha1.MigrationStatePlanning
+			Expect(k8sClient.Update(ctx, m)).To(Succeed())
+
+			m.Spec.Storage.DataMigrationStrategy = migrationv1alpha1.VolumeDataMigrationStrategyRsync
+			Expect(k8sClient.Update(ctx, m)).To(Succeed())
+		})
+
+		It("does not unlock storage by returning to Planning after start", func() {
+			_, m := planningFixture(GinkgoT())
+			m.Spec.State = migrationv1alpha1.MigrationStateRunning
+			createMigration(m)
+			now := metav1.Now()
+			m.Status.StartTime = &now
+			Expect(k8sClient.Status().Update(ctx, m)).To(Succeed())
+
+			m.Spec.State = migrationv1alpha1.MigrationStatePlanning
+			Expect(k8sClient.Update(ctx, m)).To(Succeed())
+
+			m.Spec.Storage.DataMigrationStrategy = migrationv1alpha1.VolumeDataMigrationStrategyRsync
+			expectStorageUpdateRejected(m)
+		})
+	})
+
 	It("rejects enabling migrateStorage after the migration has started", func() {
 		_, m := planningFixture(GinkgoT())
 		m.Spec.MigrateStorage = false
@@ -175,6 +255,14 @@ var _ = Describe("Storage planning against the API server", func() {
 		Expect(err).To(MatchError(ContainSubstring("migrateStorage cannot be enabled after the migration has started")))
 	})
 })
+
+func expectStorageUpdateRejected(m *migrationv1alpha1.VmwareCloudFoundationMigration) {
+	GinkgoHelper()
+	err := k8sClient.Update(ctx, m)
+	Expect(apierrors.IsInvalid(err)).To(BeTrue(), "Update error: %v", err)
+	Expect(err).To(MatchError(ContainSubstring("spec.storage: Invalid value:")))
+	Expect(err).To(MatchError(ContainSubstring("storage can only be changed before migration starts")))
+}
 
 func markInfrastructurePrepared(m *migrationv1alpha1.VmwareCloudFoundationMigration) {
 	GinkgoHelper()
