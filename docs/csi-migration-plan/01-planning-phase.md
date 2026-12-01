@@ -1,224 +1,163 @@
 # 01: Planning Phase
 
-Status: Implemented for planning. Data transfer, quiesce, cutover, and storage
-execution remain later phases.
+Status: Preflight, storage inventory, and blocker reporting are implemented.
+Storage execution is disabled. The [implementation checklist](#7-implementation-checklist)
+tracks completed and remaining code and test work by area.
 
-Parent design: [csi-volume-migration-plan.md](../plans/csi-volume-migration-plan.md)
+Design: [vSphere Storage Transfer with VMO enhancement](https://github.com/gnufied/enhancements-1/blob/add-vmo-storage-migration/enhancements/storage/vsphere-storage-transfer-vmo.md).
+See also the [repository's end-to-end plan](../plans/csi-volume-migration-plan.md).
+This document describes the current controller unless a behavior is explicitly
+marked as a design requirement. It covers the node replacement workflow;
+VMotion has a separate planning flow and does not run this storage planner.
 
-## Goal
-
-Make `spec.state: Planning` run every non-disruptive check, inventory vSphere CSI
-volumes into per-namespace `StorageWorkloadMigration` (SWM) objects, and report
-blockers, without changing the cluster or either vCenter's configuration.
-`Running` reuses the same steps. With `spec.migrateStorage: true`, it then stops
-with `Ready=False`, reason `StorageExecutionUnsupported`, before setting
-`startTime` or entering a disruptive condition. This temporary guard remains at
-the execution boundary until the complete storage workflow is implemented, even
-when the inventory contains no volumes. A successful plan remains
-`StoragePlanned=True`.
-
-## Non-goals
-
-- Creating `VolumeCopy` objects, transfer Pods, or target PVCs (target preparation plan).
-- Site labels on Nodes and MachineSets, and recording Namespace selectors
-  (placement plan). The customer does not touch the selector until
-  `AwaitingPlacementUpdate`, so it can be recorded then.
-- Revalidating a namespace's plan before each disruptive step (SWM controller plan).
-- Cleaning up SWMs when the migration is deleted.
+Planning checks the cluster and target vCenter, inventories vSphere volumes
+into per-namespace `StorageWorkloadMigration` (SWM) objects, and reports
+blockers. It writes migration records and events but does not reconfigure
+the cluster or either vCenter, or modify source workloads or volumes.
+Preflight can create and delete temporary probe VMs in the target vCenter.
+Target PVCs, `VolumeCopy` objects, transfer Pods, placement changes, quiesce,
+and cutover belong to the later phases in the [end-to-end plan](../plans/csi-volume-migration-plan.md#6-target-preparation-and-precopy).
 
 ## 1. State semantics
 
-VMO never writes `spec.state`. The customer creates the migration in `Pending`
-(default) or `Planning`, reviews the result, and sets `Running`.
+VMO never writes `spec.state`. For storage migration, use `Planning` to review
+the results before setting `Running`, as required by the enhancement. The
+current controller does not enforce that review step: setting `Running`
+directly still runs the planning checks and does not report `PlanningRequired`.
 
-| `spec.state` | Behavior |
-| :--- | :--- |
-| `Pending` | No work. Unchanged from today. |
-| `Planning` | Run the planning conditions, then stop. Never run a disruptive condition. |
-| `Running` | Run planning first. With `migrateStorage: true`, stop at the execution boundary with `StorageExecutionUnsupported`; otherwise continue the compute workflow. |
-| `Paused` | No work. Unchanged from today. |
+- `Pending` (default): no migration workflow runs.
+- `Planning`: stops after the planning conditions without setting `startTime`.
+- `Running`: before execution starts, runs or revalidates planning. If
+  `migrateStorage: true` and planning succeeds, sets `Ready=False` with reason
+  `StorageExecutionUnsupported` and leaves `StoragePlanned=True`. This happens
+  even with zero inventoried volumes, before `startTime` or any disruptive
+  condition. With storage migration disabled, the compute workflow can proceed.
+- `Paused`: stops the workflow and reports `Ready=False`, reason `Paused`,
+  for an in-progress migration. Resume by setting `Running`.
 
-Setting `Running` directly is allowed and runs the same planning checks without
-the review pause. The storage execution guard still applies.
+With `status.startTime` already set, `Planning` or `Pending` (including an
+empty state) stops the workflow with `Ready=False`, reason `PlanningAfterStart`.
 
-`Planning` or `Pending` after the migration has started (see section 2.3) is
-treated like `Paused`, with `Ready=False`, reason `PlanningAfterStart`, message
-"migration has started; set spec.state to Running or Paused". CEL cannot enforce
-this because transition rules cannot read status, and `Running -> Paused ->
-Planning` would bypass a simple transition rule.
+## 2. Reconcile loop
 
-## 2. Reconcile loop changes
+The [migration reconciler](../../internal/controller/vmwarecloudfoundationmigration_controller.go)
+runs `InfrastructurePrepared` (preflight) before `StoragePlanned`. The first
+condition beyond planning is `DestinationInitialized`.
 
-### 2.1 Condition order
+In `Planning`, `Ready=False` has reason `Planning` while checks run,
+`WaitingOnRunningAfterPlanning` when both planning conditions pass, or
+`PlanBlocked` when the storage planner finds blockers. Preflight errors are
+reported on `InfrastructurePrepared`. A successful plan is saved together with
+the boundary status instead of writing an intermediate `Ready=Planning`
+update. The review boundary, storage blockers, and unsupported storage execution
+requeue after five minutes (`storage.PlanningResync`).
 
-Add `ConditionStoragePlanned = "StoragePlanned"` after `InfrastructurePrepared`:
+### Plan freshness
 
-```go
-var conditionOrder = []string{
-	ConditionInfrastructurePrepared, // planning
-	ConditionStoragePlanned,         // planning
-	ConditionDestinationInitialized,
-	ConditionMultiSiteConfigured,
-	ConditionWorkloadMigrated,
-	ConditionSourceCleaned,
-	ConditionReady,
-}
+Before `status.startTime` is set, a planning condition is complete only if it
+is `True` for the current `metadata.generation`. Changing `spec.state` from
+`Planning` to `Running`, or editing other spec fields, triggers revalidation.
+With storage enabled, once preflight passes, `StoragePlanned` refreshes the
+inventory on every pre-start pass, even if it already succeeded in the same
+generation. This includes PVC events and the periodic resync (section 3.10).
+The refresh rewrites the current inventory; it does not compare it against
+a frozen, previously reviewed plan.
 
-var planningConditions = sets.New(ConditionInfrastructurePrepared, ConditionStoragePlanned)
-```
+The reconciler persists `status.startTime` before the first disruptive handler
+it runs, not when it first sees `Running`. Once `startTime` is set, planning
+conditions that are `True` stay complete across generation changes.
 
-`InfrastructurePrepared` (preflight) is already non-disruptive. Its probe-VM
-network check creates and deletes temporary VMs in the target vCenter but does
-not change the cluster, so it is acceptable during `Planning`.
+### Status and execution guards
 
-### 2.2 Loop
+`updateStatus` merges condition changes with the latest status for the same UID
+and ignores stale-generation updates. Before execution, a newer generation may
+downgrade a successful planning condition. A same-generation refresh may
+downgrade `StoragePlanned=True` only if the committed condition still matches
+the snapshot used by this reconcile. The merge also lets
+`PlanningAfterStart` or `StorageExecutionUnsupported` replace `Ready=True`
+when rejecting a newer spec generation.
 
-```go
-switch state {
-case Pending, Paused:
-	// existing behavior
-case Planning:
-	if migrationStarted(m) { setPlanningAfterStart(m); return }
-case Running:
-	// existing resume handling
-}
-
-for _, condType := range conditionOrder {
-	if state == Planning && !planningConditions.Has(condType) {
-		setPlanComplete(m) // Ready=False, reason PlanComplete
-		return ctrl.Result{RequeueAfter: planningResync}, nil
-	}
-	if conditionSatisfied(m, condType) {
-		continue
-	}
-	if !planningConditions.Has(condType) && m.Status.StartTime == nil {
-		m.Status.StartTime = now // first disruptive step
-	}
-	// existing handler dispatch
-}
-```
-
-- `Ready` while in `Planning`: `False`, reason `Planning` while conditions run,
-  `PlanComplete` ("plan has no blockers; set spec.state to Running to start") when
-  both planning conditions are True, and `PlanBlocked` when `StoragePlanned` is False.
-- `planningResync` is 5 minutes. PVC events also trigger reconciles (section 3.6).
-
-### 2.3 Plan freshness
-
-```go
-func conditionSatisfied(m, condType) bool {
-	c := FindStatusCondition(m.Status.Conditions, condType)
-	if c == nil || c.Status != True {
-		return false
-	}
-	if planningConditions.Has(condType) && !migrationStarted(m) {
-		return c.ObservedGeneration == m.Generation
-	}
-	return true
-}
-
-func migrationStarted(m) bool { return m.Status.StartTime != nil }
-```
-
-Changing `spec.state` from `Planning` to `Running` bumps `metadata.generation`, so
-both planning conditions re-run automatically. That implements "revalidate when
-the migration changes to Running" without extra state, and also covers edits to
-`failureDomains` or `storage` after planning. After the first disruptive step,
-planning conditions stay satisfied across generation changes (pause/resume), and
-per-namespace revalidation moves to the SWM controller.
-
-`StartTime` moves from "first reconcile in `Running`" to "first disruptive
-condition". It is set and persisted before that handler runs.
-
-Storage inventory is also refreshed on every pre-start reconcile, including PVC
-metadata events and the five-minute resync. A successful `StoragePlanned` condition
-must not suppress these reads just because the migration generation is unchanged.
-After successful storage validation the reconcile continues to the review boundary
-or the first disruptive step.
-
-### 2.4 `updateStatus` guard
-
-`updateStatus` never downgrades a committed `True`. Re-planning must be able to
-turn a planning condition from `True` to `False`, so relax the guard:
-
-```go
-if existing.Status == True && cond.Status != True &&
-	cond.ObservedGeneration <= existing.ObservedGeneration {
-	continue // stale update
-}
-```
-
-A newer generation may downgrade. For same-generation storage refreshes before
-`StartTime`, a downgrade is also permitted when the committed condition still
-matches the snapshot this reconcile read. This allows new inventory blockers to
-invalidate a successful plan while retaining protection against stale concurrent
-writers. Other same-or-older-generation downgrades remain protected.
-
-Before persisting the first `StartTime`, the status writer verifies that the
-latest spec still has the same generation, is `Running`, and has both planning
-conditions satisfied. A concurrent spec change stops disruption and forces
-revalidation.
+Before recording the first `startTime`, the status writer checks that the
+migration is not being deleted, that its generation and spec are unchanged,
+that it is still `Running`, and that both planning conditions are satisfied.
+A concurrent spec change prevents the first disruptive handler from running
+on a stale plan.
 
 ## 3. `StoragePlanned` handler
 
-`StorageController.EnsureStoragePlanned` lives in
-`internal/controller/storage/planning.go`. Pure inventory and blocker logic lives
-in `internal/storageplan` and can be unit-tested without envtest.
+[`StorageController.EnsureStoragePlanned`](../../internal/controller/storage/planning.go)
+collects inventory, checks target datastore policy compatibility, and writes
+plans. The inventory and blocker rules live in
+[`internal/storageplan`](../../internal/storageplan).
 
 ### 3.1 Storage migration not enabled
 
-If `spec.migrateStorage` is false, set `StoragePlanned=True`, reason
-`NotConfigured`. The preflight check in section 4 still blocks clusters that have
-vSphere CSI PVs. When `migrateStorage` is true, inventory runs even if the optional
-`spec.storage` configuration is omitted. The API rejects `spec.storage` unless
-`migrateStorage` is true.
+When `spec.migrateStorage` is false and preflight has passed, the handler
+deletes stale planning SWMs and sets `StoragePlanned=True`, reason
+`NotConfigured`. When `migrateStorage` is true, inventory runs even if the
+optional `spec.storage` configuration is omitted.
 
 ### 3.2 Inventory
 
-1. List PVs with `spec.csi.driver == csi.vsphere.vmware.com`. Include in-tree
-   vSphere volumes and vSphere CSI-migrated annotations so source disks are
-   inventoried rather than silently omitted.
-2. For each PV:
-   - `Bound`: read `spec.claimRef`, get the PVC, and require PVC UID ==
-     `claimRef.uid` and `pvc.spec.volumeName == pv.name`. Otherwise record a
-     cluster-level blocker `PVCBindingMismatch`.
-   - Not bound (`Available`, `Released`): cluster-level blocker `UnboundVolume`.
-     These would be left on the source vCenter when it is removed, so the
-     customer must delete them (or bind them to a PVC) before the migration can
-     proceed.
-3. Group bound volumes by PVC namespace. Each namespace gets one SWM.
+1. List PVs and select native vSphere CSI PVs (`spec.csi.driver:
+   csi.vsphere.vmware.com`), in-tree `spec.vsphereVolume` PVs, and PVs
+   annotated `pv.kubernetes.io/migrated-to: csi.vsphere.vmware.com`.
+2. Any PV not in `Bound` phase gets the plan-wide blocker `UnboundVolume`.
+   A bound PV must have a claim reference with a nonempty UID, a PVC at the
+   referenced name and namespace with that UID, and
+   `pvc.spec.volumeName` equal to the PV name. Otherwise the planner
+   records `PVCBindingMismatch` and does not add the volume to an SWM.
+3. After validating the binding, skip generic ephemeral claims. The planner
+   identifies them by a `v1` Pod controller owner reference on the PVC; it
+   does not record a blocker solely because the claim is ephemeral.
+4. Group the remaining volumes by PVC namespace, one SWM per namespace.
+   Each entry records the source PVC and PV names and UIDs, the CSI volume
+   handle or in-tree volume path when present, and the target failure domain
+   when resolved.
 
 ### 3.3 Per-volume checks
 
 Each failed check adds a `{reason, message}` blocker to the volume
 (`status.volumes[].blockers`, see section 5).
 
-| Reason | Check |
-| :--- | :--- |
-| `RawBlockUnsupported` | `pv.spec.volumeMode == Block` |
-| `StaticVolumeUnsupported` | PVC has no `storageClassName`, or the StorageClass does not exist |
-| `ImmediateBindingUnsupported` | StorageClass `volumeBindingMode` is not `WaitForFirstConsumer` |
-| `StorageClassPinnedToSource` | StorageClass has a `datastoreurl` parameter (case-insensitive) or `allowedTopologies` |
-| `StoragePolicyMissing` | StorageClass has no `storagepolicyname` parameter, or (customer-created StorageClasses only) the policy does not exist in the target vCenter or matches no datastore in the target failure domain (section 3.5) |
-| `TargetFailureDomainUnresolved` | section 3.4 |
-| `TargetFailureDomainInvalid` | override annotation names a failure domain not in `spec.failureDomains` |
-| `IncompatiblePodTopology` | a Pod mounting several migrating PVCs resolves them to different target failure domains |
+- `SourceVolumeHandleMissing`: the PV does not provide a CSI volume handle
+  or in-tree vSphere volume path.
+- `RawBlockUnsupported`: the PV uses `volumeMode: Block`.
+- `StaticVolumeUnsupported`: the PVC does not reference an existing
+  StorageClass.
+- `ImmediateBindingUnsupported`: the source StorageClass does not use
+  `WaitForFirstConsumer`.
+- `StorageClassPinnedToSource`: the source class has a `datastoreurl`
+  parameter (case-insensitive) or nonempty `allowedTopologies`.
+- `StoragePolicyMissing`: the source class has no nonempty `storagepolicyname`
+  parameter, or its non-default policy is missing or incompatible with the
+  target datastore (section 3.5).
+- `TargetFailureDomainUnresolved`: no override, mapping, or single-target
+  fallback resolves the target (section 3.4).
+- `TargetFailureDomainInvalid`: the PVC override does not name an entry in
+  `spec.failureDomains`.
+- `IncompatiblePodTopology`: a non-terminal Pod uses inventoried PVCs
+  resolving to different target failure domains.
 
-In-tree vSphere PVs, CSI-migrated PVs, and vSAN file volumes (`file:` handles)
-are supported by planning and do not receive type-specific blockers. They still
-undergo the checks above. Data transfer is a later phase; target StorageClass
-mapping and validation of file-capable target provisioning remain follow-ups.
+StorageClass checks use the PVC's **source** class even when a
+`storageClassMapping` entry exists. Planning checks that mapped target classes
+exist (section 3.6) but does not apply the mapping. There is no blocker based
+solely on the PV being in-tree, CSI-migrated, or a vSAN file volume (`file:`
+handle); inventory support does not imply target provisioning or copy support.
 
 ### 3.4 Target failure domain resolution
 
 Source failure domain of a PV:
 
-1. Read `pv.spec.nodeAffinity` for `topology.csi.vmware.com/openshift-region` and
-   `topology.csi.vmware.com/openshift-zone` (fall back to
-   `topology.kubernetes.io/region|zone`). Match against Infrastructure
-   `spec.platformSpec.vsphere.failureDomains[].region/zone`.
-2. No topology affinity and the source has exactly one failure domain: that one.
-3. Otherwise: unknown.
+1. Evaluate the required PV node-affinity terms against the region and zone
+   of the source Infrastructure failure domains. The planner recognizes
+   `topology.csi.vmware.com/openshift-region`,
+   `topology.csi.vmware.com/openshift-zone`, `topology.kubernetes.io/region`,
+   and `topology.kubernetes.io/zone`. Only a unique match across the
+   alternative terms resolves a source domain.
+2. If there is no required node affinity and exactly one source failure
+   domain, use that domain. Otherwise, without a unique match, the source
+   domain remains unknown.
 
 Target failure domain:
 
@@ -229,196 +168,224 @@ migration.openshift.io/target-failure-domain annotation on the PVC
   -> TargetFailureDomainUnresolved
 ```
 
-When the target has a single failure domain, no mapping or annotation is
-required: every volume resolves to it.
+An invalid override blocks the volume rather than falling back. The
+single-target fallback applies to volume placement; it does not bypass
+the compute workflow's failure-domain mapping validation.
 
 `IncompatiblePodTopology` is computed from current Pods (any phase except
-`Succeeded`/`Failed`). Workloads scaled to zero are not checked; the SWM
-controller rechecks before target preparation.
+`Succeeded`/`Failed`). Workloads scaled to zero are not checked.
 
 ### 3.5 Storage policy checks
 
-The CSI operator creates its own policy (`openshift-storage-policy-<infraID>`) in
-the target vCenter only after `MultiSiteConfigured` adds the target vCenter to
-Infrastructure. Planning therefore skips the policy lookup for StorageClasses
-owned by the CSI operator (`thin-csi`, recognized by that policy name) and the
-target preparation plan verifies them later.
+Planning skips PBM lookup for any source class whose policy name is
+`openshift-storage-policy-<infraID>`. The CSI operator creates that default
+policy after the target vCenter is added to Infrastructure; the enhancement
+defers its verification to target preparation.
 
-For other StorageClasses, connect to each target vCenter used by a resolved
-target failure domain and use a new `internal/vsphere/pbm.go`:
-
-- `GetProfileIDByName(ctx, session, name)` (`pbm.Client.ProfileIDByName`)
-- `IsDatastoreCompatible(ctx, session, profileID, datastore)` (`CheckRequirements`
-  against the failure domain's `topology.datastore`)
-
-Cache results per (vCenter, policy, datastore) within one reconcile.
-The pinned govmomi PBM client, methods, types, and simulator are vendored with
-`go mod vendor`. Policy lookup uses `QueryProfile` and `RetrieveContent` so a
-missing policy can be distinguished from transport or permission errors;
-`ProfileIDByName` represents both cases as errors. Datastore compatibility uses
-`CheckRequirements` against the exact target datastore.
+For other named policies with a resolved target failure domain,
+[`internal/vsphere/pbm.go`](../../internal/vsphere/pbm.go) uses `QueryProfile`
+and `RetrieveContent` to find the policy by name, then `CheckRequirements`
+against the exact `topology.datastore` in the target failure domain.
+Compatibility results are cached per vCenter, policy, datacenter, and datastore
+for the pass. A missing policy or an incompatible datastore is a blocker;
+connection, permission, or PBM query failures are reconcile errors instead.
 
 ### 3.6 Cluster-level checks
 
-Recorded on the migration's `StoragePlanned` condition, not on an SWM:
+These blockers appear in the migration's `StoragePlanned` condition message,
+not on individual volumes:
 
-| Reason | Check |
-| :--- | :--- |
-| `UnboundVolume`, `PVCBindingMismatch` | section 3.2 |
-| `TopologyCategoriesConflict` | `spec.failureDomains` has one entry and `ClusterCSIDriver` `spec.driverConfig.vSphere.topologyCategories` is set to anything other than `[openshift-zone, openshift-region]` (parent design 5.2) |
-| `TargetTopologyOverlapsSource` | a target failure domain has the same region and zone as a source failure domain |
-| `PlatformNamespaceUnsupported` | a vSphere CSI PVC exists in an `openshift-*` or `kube-*` namespace other than `openshift-monitoring` and `openshift-image-registry` (section 3.11) |
+- `UnboundVolume`, `PVCBindingMismatch`: inventory failures (section 3.2).
+- `TopologyCategoriesConflict`: there is one target failure domain and the
+  CSI driver's nonempty `spec.driverConfig.vSphere.topologyCategories` is
+  not exactly `openshift-zone` and `openshift-region` (either order).
+- `TargetTopologyOverlapsSource`: a target shares both region and zone
+  with a source failure domain.
+- `StorageClassMappingTargetMissing`: a target named in
+  `spec.storage.storageClassMapping` does not exist, even if no inventoried
+  volume currently uses the corresponding source class.
+- `PlatformNamespaceUnsupported`: an inventoried PVC belongs to a platform
+  namespace outside the allowlist in section 3.11.
 
 ### 3.7 Consumers
 
-For each Pod that mounts a migrating PVC, follow controller owner references:
-Pod -> ReplicaSet -> Deployment, Pod -> StatefulSet, Pod -> DaemonSet, Pod -> Job
--> CronJob. Stop at the first owner that is not one of these kinds and record it
-(for example an operator CR). A Pod with no controller is recorded itself.
-Deduplicate by UID.
+For each non-terminal Pod that uses an inventoried PVC, the planner follows
+controller owner references through `apps/v1` ReplicaSets, Deployments,
+StatefulSets, and DaemonSets and `batch/v1` Jobs and CronJobs. It verifies
+the UID of each fetched owner. It records an unsupported or deleted owner by
+reference and stops there; a bare Pod is recorded itself. The resulting
+consumer list is deduplicated by UID and is informational, not a quiesce check.
 
 ### 3.8 Writing SWMs
 
-- Name `vcf-storage-<first 8 characters of migration UID>`, label
-  `migration.openshift.io/migration-uid=<uid>`. No owner reference: the
-  migration lives in the operator namespace and cannot own objects in other
-  namespaces.
-- Create or update `spec.migrationRef`, then update status:
-  - `phase: Planning`
-  - `volumes`, `consumers`
-  - condition `Planned`: `True`, reason `NoBlockers`; or `False`, reason
-    `Blocked`, message `"<n> of <m> volumes blocked"`.
-- Delete an SWM with `phase: Planning` in a namespace that no longer has vSphere
-  CSI PVCs. Never delete an SWM past `Planning`.
+- SWMs are named `vcf-storage-<first 8 characters of migration UID>` and
+  labeled `migration.openshift.io/migration-uid=<uid>`. They have no owner
+  reference to the migration because it lives in a different namespace.
+- The controller sets `spec.migrationRef` at creation and rejects a reference
+  mismatch on an existing SWM. It does not rewrite customer action fields.
+  For SWMs with phase empty or `Planning`, it writes `status.phase: Planning`,
+  `status.volumes`, `status.consumers`, and `Planned=True` (`NoBlockers`) or
+  `Planned=False` (`Blocked`, `<n> of <m> volumes blocked`). `Planned`
+  reflects volume blockers in that namespace, not plan-wide blockers.
+- A namespace-local failure becomes a plan-wide `ConsumerResolutionFailed`,
+  `NamespaceTerminating`, or `StoragePlanWriteFailed` blocker. The planner
+  continues with the remaining namespaces unless reconciliation is no
+  longer permitted.
+- The controller deletes its own stale SWMs with phase empty or `Planning`
+  when a namespace leaves the inventory, when a predecessor's plan remains,
+  when the disabled-storage handler runs, or when the migration record is
+  released before finalizer removal. A deletion request alone does not
+  release the record: the migration must be complete or an administrator
+  must set `migration.openshift.io/allow-deletion: "true"`. The planner does
+  not update or delete SWMs past `Planning`.
 
 ### 3.9 Migration condition
 
 - `StoragePlanned=True`, reason `Completed`: "Planned <m> volumes in <k> namespaces".
-- `StoragePlanned=False`, reason `PlanBlocked`: "<n> volumes blocked in <j>
-  namespaces; <cluster blockers>; see StorageWorkloadMigration status". Bound the
-  message with `boundConditionMessage`.
+- `StoragePlanned=False` and `Ready=False`, both with reason `PlanBlocked`:
+  a bounded summary of blocked volumes and namespaces, plan-wide blockers,
+  and a pointer to SWM status.
 
-Blockers are not errors: the handler returns `RequeueAfter: planningResync` and
-no error, so the existing error path does not overwrite the condition and the
-rate limiter does not back off.
+Reported blockers trigger the five-minute requeue without a reconcile error.
+Inventory or PBM read failures that prevent planning go through the reconcile
+error path instead.
 
 ### 3.10 Watches
 
-Add a metadata-only watch on PVCs (`builder.OnlyMetadata`) that enqueues the
-singleton `cluster` request, so adding or fixing an override annotation is
-reflected quickly. PVs, Pods, and StorageClasses are read with `KubeClient` on
-each pass and rely on the 5-minute resync.
+The metadata-only PVC watch (`builder.OnlyMetadata`) enqueues the singleton
+`cluster` migration when storage is enabled, the state is `Planning` or
+`Running`, and `startTime` is unset. Updates to generation, annotations,
+owner references, or deletion timestamp can trigger a refresh; an update
+that only changes server-managed metadata does not. The planner lists PVs,
+PVCs, Pods, and StorageClasses with `KubeClient` on each pass. Changes without
+a matching PVC event are picked up on the periodic resync.
 
 ### 3.11 Platform namespaces
 
-`openshift-monitoring` (Prometheus and Alertmanager) and
-`openshift-image-registry` (image registry PVC) are planned like any other
-namespace: they get an SWM, and their volumes go through the same checks.
-Their consumers are operator-managed: the owner walk stops at the Prometheus or
-Alertmanager CR (`monitoring.coreos.com`) or at the image registry Deployment.
-Customers cannot quiesce them by scaling workloads down, because the operators
-reconcile them back; the quiesce procedure for these namespaces is defined in
-the quiesce plan.
+Among namespaces prefixed `openshift-` or `kube-`, only
+`openshift-monitoring` and `openshift-image-registry` are allowed by planning.
+Other platform namespaces with inventoried volumes still get an SWM, but
+also cause a plan-wide `PlatformNamespaceUnsupported` blocker. Planning
+does not quiesce operator-managed workloads in either allowlisted namespace.
 
-Any other `openshift-*` or `kube-*` namespace with a vSphere CSI PVC (for
-example a layered operator) is a `PlatformNamespaceUnsupported` blocker.
-
-## 4. Preflight changes
+## 4. Storage preflight
 
 In `runPreflightChecks`:
 
-- With `spec.migrateStorage: false`, `checkNoVSphereCSIPersistentVolumes` blocks
-  vSphere CSI PVs and suggests enabling `spec.migrateStorage`;
-  `checkVSphereStorageManagement` requires `ClusterCSIDriver` `Removed`.
-- With `spec.migrateStorage: true`, the PV check is skipped and PVs become
-  inventory. `checkStorageManagementForPlan` requires `ClusterCSIDriver` `Managed`.
+- With `spec.migrateStorage: false`, `checkNoVSphereCSIPersistentVolumes`
+  blocks native PVs using `spec.csi.driver: csi.vsphere.vmware.com` and
+  suggests enabling storage planning or removing those PVs. This check does
+  not use the broader in-tree and migrated-volume detection in section 3.2.
+  `StorageController.CheckStorageManagement` requires the vSphere
+  `ClusterCSIDriver` to be `Removed`. `Storage/cluster` not being `Unmanaged`
+  or `Removed` is a warning, not a blocker.
+- With `spec.migrateStorage: true`, preflight skips that PV check and requires
+  the vSphere `ClusterCSIDriver` to be `Managed`. The opt-in controls both
+  checks, regardless of whether `spec.storage` is set.
 
-## 5. API changes
+## 5. Planning API
 
-`api/v1alpha1/vmwarecloudfoundationmigration_types.go`:
-
-- `ConditionStoragePlanned = "StoragePlanned"`.
-- Reasons `ReasonPlanning`, `ReasonPlanComplete`, `ReasonPlanBlocked`,
-  `ReasonPlanningAfterStart`, `ReasonNotConfigured`.
-- Update the `Conditions` godoc and `State` godoc to describe `Planning`.
-
-`api/v1alpha1/storageworkloadmigration_types.go`:
-
-```go
-// StorageWorkloadMigrationBlocker explains why a volume cannot be migrated.
-type StorageWorkloadMigrationBlocker struct {
-	// Reason is a CamelCase blocker identifier.
-	// +required
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=64
-	Reason string `json:"reason"`
-
-	// Message explains the blocker and how to resolve it.
-	// +required
-	// +kubebuilder:validation:MaxLength=1024
-	Message string `json:"message"`
-}
-
-// in StorageWorkloadMigrationVolume:
-	// Blockers lists reasons this volume cannot be migrated; empty when it can.
-	// +optional
-	// +listType=map
-	// +listMapKey=reason
-	Blockers []StorageWorkloadMigrationBlocker `json:"blockers,omitempty"`
-```
-
-Plus the condition type constant `StorageWorkloadMigrationConditionPlanned = "Planned"`.
+- [`VmwareCloudFoundationMigration`](../../api/v1alpha1/vmwarecloudfoundationmigration_types.go):
+  `migrateStorage` defaults to `false`; `spec.storage` is optional and allowed
+  only when `migrateStorage` is `true`. The CRD rejects newly enabling
+  `migrateStorage` after `status.startTime` is set. The API accepts `Auto`
+  (default) and `Rsync` for `spec.storage.dataMigrationStrategy`, but planning
+  does not select a mover.
+- [`StorageWorkloadMigration`](../../api/v1alpha1/storageworkloadmigration_types.go):
+  `status.phase` remains `Planning` whether or not there are blockers.
+  The `Planned` condition summarizes per-volume blockers.
+  `status.volumes[].blockers` is a list keyed by `reason`, with a
+  `message` of up to 1024 characters.
 
 ## 6. RBAC
 
-Add `+kubebuilder:rbac` markers:
+The [manager role](../../config/rbac/role.yaml) grants PVC get/list/watch,
+StorageClass get/list, owner lookups for ReplicaSets, StatefulSets, DaemonSets,
+Jobs, and CronJobs, plus SWM get/list/watch/create/update/delete and SWM
+status get/update/patch. Planning also uses existing read permissions for
+Deployments, PVs, Pods, Infrastructure, and `ClusterCSIDriver`. The planner
+does not list Namespace objects.
 
-- `""`: `persistentvolumeclaims` get/list/watch, `namespaces` get/list
-- `storage.k8s.io`: `storageclasses` get/list
-- `apps`: `replicasets`, `statefulsets`, `daemonsets` get
-- `batch`: `jobs`, `cronjobs` get
-- `migration.openshift.io`: `storageworkloadmigrations` get/list/watch/create/update/delete,
-  `storageworkloadmigrations/status` get/update/patch
+## 7. Implementation checklist
 
-`persistentvolumes`, `pods`, and `clustercsidrivers` are already readable.
+### Planning APIs ([§5](#5-planning-api))
 
-## 7. Tests
+- [x] Add the v1alpha1 storage opt-in and require it for `spec.storage`.
+- [x] Expose SWM status for volume identities, target domains, consumers, and blockers.
+- [x] Reject newly enabling `migrateStorage` after `startTime`;
+  [envtest](../../internal/controller/storage_planning_envtest_test.go) covers this rule.
+- [ ] Decide how to handle `spec.storage` edits in `Running`: the enhancement
+  calls them unsupported, but the CRD allows them.
 
-Unit (`internal/storageplan`, table-driven):
+### State transitions and plan freshness ([§1](#1-state-semantics), [§2](#2-reconcile-loop))
 
-- source failure domain from PV affinity, single-FD fallback, ambiguous
-- target failure domain precedence, invalid override, single-target fallback
-- each per-volume blocker in section 3.3
-- multi-PVC Pod topology compatibility
-- consumer owner walk, including an unknown owner kind and a bare Pod
-- each cluster-level blocker in section 3.6
+- [x] Publish the planning result before `DestinationInitialized`. In `Running`
+  with storage enabled, report `StorageExecutionUnsupported` even for an empty plan.
+- [x] Refresh pre-start inventory even for the same generation; guard status
+  writes and the first `startTime` against stale results.
+- [x] Cover refresh, execution guards, and `startTime` ordering in
+  [controller tests](../../internal/controller/storage_planning_test.go).
+- [ ] Require successful `Planning` before a storage-enabled start.
+- [ ] Test that a direct start in `Running` reports `PlanningRequired` and leaves `startTime` unset.
+- [ ] Compare inventory with the reviewed plan on transition to `Running`;
+  require another review for a new or replaced PVC or PV. Checks before later
+  disruptive transitions belong to execution.
+- [ ] Test new and replaced volumes, including a replacement with the same
+  name but a different UID, and an unchanged inventory that passes revalidation.
 
-Unit (`internal/vsphere`, govmomi simulator): policy lookup and datastore compatibility.
+### Inventory, topology, and mover selection ([§3.2](#32-inventory), [§3.4](#34-target-failure-domain-resolution), [§3.7](#37-consumers))
 
-Controller (envtest, Ginkgo):
+- [x] Verify bindings and record PVC and PV identities by namespace.
+- [x] Resolve target domains by override, mapping, then single-target fallback;
+  flag non-terminal Pods using volumes mapped to different domains.
+- [x] Record each observed consumer once by UID, including bare Pods and
+  owners identified only by reference.
+- [x] Cover bindings, topology, blockers, and owner resolution in
+  [planner tests](../../internal/storageplan/plan_test.go).
+- [ ] Report a planning blocker for bound generic ephemeral claims.
+- [ ] Update the planner test that currently expects those claims to be skipped;
+  verify that the plan is blocked instead.
+- [ ] Resolve `spec.storage.dataMigrationStrategy` to a concrete mover for each
+  volume. Creating a `VolumeCopy` belongs to target preparation.
+- [ ] Test mover selection for both the default `Auto` and explicit `Rsync` strategies.
 
-- `Planning` runs `InfrastructurePrepared` and `StoragePlanned` only;
-  `DestinationInitialized` never runs and `StartTime` stays nil.
-- `Planning` -> `Running` re-runs both planning conditions (generation bump),
-  then proceeds.
-- `Running` with a blocked plan stops at `StoragePlanned`.
-- Fixing a blocker (adding an override annotation) clears it.
-- `Planning` after `StartTime` is set reports `PlanningAfterStart` and does nothing.
-- `updateStatus` lets a newer generation downgrade a planning condition.
-- Preflight: `spec.storage` set skips the PV check and requires CSI `Managed`.
+### StorageClass mapping, policy, and capacity ([§3.3](#33-per-volume-checks), [§3.5](#35-storage-policy-checks), [§3.6](#36-cluster-level-checks))
 
-## 8. Implementation order
+- [x] Report missing mapped target classes even if no volume uses their source.
+- [x] Check named non-default policies against the exact target datastore;
+  [PBM simulator tests](../../internal/vsphere/pbm_test.go) cover lookup and compatibility.
+- [ ] Validate that the resolved target class can provision the volume in its
+  target domain. Allow an Immediate-binding or pinned source class only with
+  a suitable explicit mapping.
+- [ ] Test each restricted source class with and without a suitable mapping.
+- [ ] Use the resolved target class for the PBM check and the default-policy
+  exception. Verification of the operator-created policy belongs to target preparation.
+- [ ] Test a mapping where the source and target name different policies;
+  the target policy must determine the result.
+- [ ] Block a plan if the total space needed on a target datastore across all
+  namespaces exceeds its free space.
+- [ ] Test two namespaces that each fit on a datastore alone but exceed its
+  capacity together.
 
-1. API: condition, reasons, blocker type; `make manifests generate`.
-2. Reconcile loop: planning prefix, freshness, `StartTime`, `updateStatus` guard
-   (with `StoragePlanned` stubbed to `NotConfigured`). Controller tests.
-3. Preflight changes.
-4. `internal/storageplan` inventory and blockers, then the handler, SWM writes,
-   watch, and RBAC.
-5. PBM helpers and customer-StorageClass policy checks.
+### SWM lifecycle and blocker reporting ([§3.1](#31-storage-migration-not-enabled), [§3.8](#38-writing-swms), [§3.9](#39-migration-condition), [§3.11](#311-platform-namespaces))
 
-Each step is a separate PR.
+- [x] Publish namespace plans with per-volume reasons and messages. Report
+  namespace-local failures while continuing to plan other namespaces.
+- [x] Report `Completed` or `PlanBlocked` on the migration and distinguish
+  blockers from errors that prevent planning.
+- [x] Inventory unsupported platform namespaces while reporting a plan-wide blocker.
+- [x] Clean up operator-owned stale planning records, including when storage
+  is disabled; report `NotConfigured` in the disabled case.
+- [x] Cover cleanup and namespace-local failures in
+  [lifecycle tests](../../internal/controller/storage_planning_lifecycle_test.go).
 
-## 9. Open decisions
+### Preflight, watches, and permissions ([§4](#4-storage-preflight), [§3.10](#310-watches), [§6](#6-rbac))
 
-Tracked in [data_migration_action.md](../learn/data_migration_action.md#open-questions-from-the-planning-phase-plan).
+- [x] Select PV and CSI management-state checks using `migrateStorage`,
+  including when `spec.storage` is omitted.
+- [x] Enqueue eligible pre-start migrations on planning-relevant PVC metadata changes.
+- [x] Grant inventory reads, the PVC watch, and SWM lifecycle and status permissions.
+- [x] Cover management-state checks, watch predicates, stale plans, and policy
+  selection in [storage controller tests](../../internal/controller/storage/planning_test.go).
+- [x] Verify persisted plans, blocker changes after annotation edits, and
+  generation revalidation in [envtest](../../internal/controller/storage_planning_envtest_test.go).
