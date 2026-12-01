@@ -317,8 +317,8 @@ does not list Namespace objects.
 - [x] Expose SWM status for volume identities, target domains, consumers, and blockers.
 - [x] Reject newly enabling `migrateStorage` after `startTime`;
   [envtest](../../internal/controller/storage_planning_envtest_test.go) covers this rule.
-- [ ] Decide how to handle `spec.storage` edits in `Running`: the enhancement
-  calls them unsupported, but the CRD allows them.
+- [x] Use CEL to allow `spec.storage` edits only before `startTime` and only
+  when both the old and new states are `Pending` or `Planning`.
 
 ### State transitions and plan freshness ([§1](#1-state-semantics), [§2](#2-reconcile-loop))
 

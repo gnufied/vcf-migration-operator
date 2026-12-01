@@ -168,7 +168,11 @@ spec:
 
 If VMO can't map every vSphere PV/PVC in the cluster to a datastore in target vCenter VMO will block migration during planning phase.
 
-It should be noted that - customers can edit `spec.Storage.*` while migration object remains in `Pending` or `Planning` phase. Once migration enters `Running` phase, editing those fields is unsupported.
+The API server allows adding, editing, or removing `spec.storage` only before
+`status.startTime` is set and when both the old and new `spec.state` are
+`Pending` or `Planning`. Submit storage edits before switching to `Running`.
+If migration has not started, you can switch back to `Planning` without
+changing storage, then edit the storage settings and review the updated plan.
 
 #### StorageWorkloadMigration
 
