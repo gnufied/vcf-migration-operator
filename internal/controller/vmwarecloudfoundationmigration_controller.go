@@ -297,6 +297,15 @@ func (r *VmwareCloudFoundationMigrationReconciler) runStateGuard(ctx context.Con
 		return true, nil
 	}
 
+	if isStoragePlanningRequired(migration) {
+		const reason = migrationv1alpha1.ReasonPlanningRequired
+		const message = "Set spec.state to Planning and wait for storage planning to complete before setting it to Running"
+		if util.SetCondition(migration, migrationv1alpha1.ConditionReady, metav1.ConditionFalse, reason, message) && r.Recorder != nil {
+			r.Recorder.Eventf(migration, nil, "Warning", reason, migrationv1alpha1.ConditionReady, "%s", message)
+		}
+		return true, r.updateStatus(ctx, migration, baseStatus)
+	}
+
 	if state == migrationv1alpha1.MigrationStatePlanning {
 		util.SetCondition(migration, migrationv1alpha1.ConditionReady, metav1.ConditionFalse, migrationv1alpha1.ReasonPlanning, "Running non-disruptive migration checks")
 	}
@@ -316,9 +325,19 @@ func (r *VmwareCloudFoundationMigrationReconciler) runStateGuard(ctx context.Con
 	return false, nil
 }
 
+func isStoragePlanningRequired(migration *migrationv1alpha1.VmwareCloudFoundationMigration) bool {
+	if migration.Spec.State != migrationv1alpha1.MigrationStateRunning || !migration.Spec.MigrateStorage || migration.Status.StartTime != nil {
+		return false
+	}
+	// A successful plan from before the state transition admits revalidation,
+	// not execution. NotConfigured is not a successful storage plan.
+	planned := apimeta.FindStatusCondition(migration.Status.Conditions, migrationv1alpha1.ConditionStoragePlanned)
+	return planned == nil || planned.Status != metav1.ConditionTrue || planned.Reason != migrationv1alpha1.ReasonCompleted
+}
+
 func isPlanningOrPausedReason(reason string) bool {
 	switch reason {
-	case migrationv1alpha1.ReasonPaused, migrationv1alpha1.ReasonPlanning, migrationv1alpha1.ReasonWaitingOnRunningAfterPlanning, migrationv1alpha1.ReasonPlanBlocked, migrationv1alpha1.ReasonPlanningAfterStart:
+	case migrationv1alpha1.ReasonPaused, migrationv1alpha1.ReasonPlanning, migrationv1alpha1.ReasonPlanningRequired, migrationv1alpha1.ReasonWaitingOnRunningAfterPlanning, migrationv1alpha1.ReasonPlanBlocked, migrationv1alpha1.ReasonPlanningAfterStart:
 		return true
 	default:
 		return false
@@ -378,6 +397,12 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileWorkflow(ctx context
 	state := migration.Spec.State
 
 	if hasVMotionSelection(migration) {
+		// VMotion does not run the storage workflow, even if a previous
+		// Planning pass used node replacement on this migration.
+		if state == migrationv1alpha1.MigrationStateRunning && migration.Spec.MigrateStorage {
+			r.StorageController.BlockUnsupportedStorageMigration(migration)
+			return ctrl.Result{}, r.updateStatus(ctx, migration, baseStatus)
+		}
 		return r.reconcileVMotionWorkflow(ctx, migration, baseStatus, state)
 	}
 
@@ -1884,7 +1909,7 @@ func isReadyRejectionOfNewerSpec(cond, existing metav1.Condition) bool {
 		return false
 	}
 	switch cond.Reason {
-	case migrationv1alpha1.ReasonPlanningAfterStart, migrationv1alpha1.ReasonStorageExecutionUnsupported:
+	case migrationv1alpha1.ReasonPlanningAfterStart, migrationv1alpha1.ReasonPlanningRequired, migrationv1alpha1.ReasonStorageExecutionUnsupported:
 		return true
 	default:
 		return false

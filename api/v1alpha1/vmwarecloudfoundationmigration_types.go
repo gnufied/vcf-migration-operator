@@ -1076,6 +1076,8 @@ const (
 const (
 	// ReasonPlanning indicates non-disruptive checks are running.
 	ReasonPlanning = "Planning"
+	// ReasonPlanningRequired indicates storage migration must complete an explicit Planning pass before Running.
+	ReasonPlanningRequired = "PlanningRequired"
 	// ReasonWaitingOnRunningAfterPlanning indicates the plan is ready for customer review.
 	ReasonWaitingOnRunningAfterPlanning = "WaitingOnRunningAfterPlanning"
 	// ReasonPlanBlocked indicates storage blockers prevent migration.
