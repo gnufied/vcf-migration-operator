@@ -244,6 +244,7 @@ func TestPlanningStopsAfterInventoryCreation(t *testing.T) {
 
 func TestRunningBlockedPlan(t *testing.T) {
 	r, m := planningFixture(t)
+	m = reconcilePlan(t, r, m)
 	m.Spec.State = migrationv1alpha1.MigrationStateRunning
 	if err := r.Update(context.Background(), m); err != nil {
 		t.Fatal(err)
@@ -258,6 +259,7 @@ func TestRunningBlockedPlan(t *testing.T) {
 	}
 	got := reconcilePlan(t, r, m)
 	requirePlanCondition(t, got, migrationv1alpha1.ConditionStoragePlanned, migrationv1alpha1.ReasonPlanBlocked, metav1.ConditionFalse)
+	requirePlanCondition(t, got, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonPlanBlocked, metav1.ConditionFalse)
 	if got.Status.StartTime != nil {
 		t.Fatal("blocked Running migration started")
 	}
@@ -265,11 +267,9 @@ func TestRunningBlockedPlan(t *testing.T) {
 	for len(recorder.Events) > 0 {
 		<-recorder.Events
 	}
-	unchanged := reconcilePlan(t, r, m)
-	if unchanged.ResourceVersion != got.ResourceVersion {
-		t.Fatal("unchanged blocked plan caused a status update")
-	}
-	requirePlanCondition(t, unchanged, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonPlanBlocked, metav1.ConditionFalse)
+	got = reconcilePlan(t, r, m)
+	requirePlanCondition(t, got, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonPlanningRequired, metav1.ConditionFalse)
+	requirePlanCondition(t, got, migrationv1alpha1.ConditionStoragePlanned, migrationv1alpha1.ReasonPlanBlocked, metav1.ConditionFalse)
 	if drainRecorder(recorder, "Migration is running") {
 		t.Fatal("unchanged blocked plan announced that the migration is running")
 	}
@@ -277,9 +277,15 @@ func TestRunningBlockedPlan(t *testing.T) {
 	if _, err := r.KubeClient.CoreV1().PersistentVolumes().Update(context.Background(), pv, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	unblocked := reconcilePlan(t, r, m)
+	got = reconcilePlan(t, r, m)
+	requirePlanCondition(t, got, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonPlanningRequired, metav1.ConditionFalse)
+	got.Spec.State = migrationv1alpha1.MigrationStatePlanning
+	if err := r.Update(context.Background(), got); err != nil {
+		t.Fatal(err)
+	}
+	unblocked := reconcilePlan(t, r, got)
 	requirePlanCondition(t, unblocked, migrationv1alpha1.ConditionStoragePlanned, migrationv1alpha1.ReasonCompleted, metav1.ConditionTrue)
-	requirePlanCondition(t, unblocked, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonStorageExecutionUnsupported, metav1.ConditionFalse)
+	requirePlanCondition(t, unblocked, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonWaitingOnRunningAfterPlanning, metav1.ConditionFalse)
 }
 
 func TestPlanningAfterStart(t *testing.T) {
@@ -329,15 +335,17 @@ func TestPlanningGenerationFreshness(t *testing.T) {
 	}
 }
 
-func TestRunningStorageExecutionUnsupported(t *testing.T) {
+func TestRunningRequiresCompletedStoragePlanning(t *testing.T) {
 	for _, tt := range []struct {
-		name          string
-		planFirst     bool
-		withoutVolume bool
+		name                string
+		withoutVolume       bool
+		storageDisabledPlan bool
+		blockedPlanning     bool
 	}{
-		{name: "direct Running with volumes"},
-		{name: "Planning to Running", planFirst: true},
-		{name: "direct Running without volumes", withoutVolume: true},
+		{name: "direct start"},
+		{name: "empty inventory", withoutVolume: true},
+		{name: "planned with storage disabled", storageDisabledPlan: true},
+		{name: "explicit Planning had blockers", blockedPlanning: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			r, m := planningFixture(t)
@@ -347,10 +355,64 @@ func TestRunningStorageExecutionUnsupported(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if tt.planFirst {
-				m = reconcilePlan(t, r, m)
-				requirePlanCondition(t, m, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonWaitingOnRunningAfterPlanning, metav1.ConditionFalse)
+			if tt.storageDisabledPlan {
+				util.SetCondition(m, migrationv1alpha1.ConditionStoragePlanned, metav1.ConditionTrue, migrationv1alpha1.ReasonNotConfigured, "Storage migration is not enabled")
+				if err := r.Status().Update(ctx, m); err != nil {
+					t.Fatal(err)
+				}
 			}
+			if tt.blockedPlanning {
+				pvc, err := r.KubeClient.CoreV1().PersistentVolumeClaims("app").Get(ctx, "data", metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				pvc.Annotations = map[string]string{storageplan.TargetFailureDomainAnnotation: "missing"}
+				if _, err := r.KubeClient.CoreV1().PersistentVolumeClaims("app").Update(ctx, pvc, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				m = reconcilePlan(t, r, m)
+				requirePlanCondition(t, m, migrationv1alpha1.ConditionStoragePlanned, migrationv1alpha1.ReasonPlanBlocked, metav1.ConditionFalse)
+			}
+			m.Spec.State = migrationv1alpha1.MigrationStateRunning
+			m.Generation++
+			if err := r.Update(ctx, m); err != nil {
+				t.Fatal(err)
+			}
+			r.KubeClient.(*fakekube.Clientset).ClearActions()
+			got := reconcilePlan(t, r, m)
+			requirePlanCondition(t, got, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonPlanningRequired, metav1.ConditionFalse)
+			if got.Status.StartTime != nil || apimeta.FindStatusCondition(got.Status.Conditions, migrationv1alpha1.ConditionDestinationInitialized) != nil {
+				t.Fatal("Running crossed the execution boundary without completing Planning")
+			}
+			if actions := r.KubeClient.(*fakekube.Clientset).Actions(); len(actions) != 0 {
+				t.Fatalf("Running performed Kubernetes planning work: %v", actions)
+			}
+			if again := reconcilePlan(t, r, m); again.ResourceVersion != got.ResourceVersion {
+				t.Fatal("unchanged PlanningRequired guard caused a status update")
+			}
+		})
+	}
+}
+
+func TestRunningStorageExecutionUnsupported(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		withoutVolume bool
+	}{
+		{name: "Planning to Running with volumes"},
+		{name: "Planning to Running without volumes", withoutVolume: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, m := planningFixture(t)
+			ctx := context.Background()
+			if tt.withoutVolume {
+				if err := r.KubeClient.CoreV1().PersistentVolumes().Delete(ctx, "pv", metav1.DeleteOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m = reconcilePlan(t, r, m)
+			requirePlanCondition(t, m, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonWaitingOnRunningAfterPlanning, metav1.ConditionFalse)
+			requirePlanCondition(t, m, migrationv1alpha1.ConditionStoragePlanned, migrationv1alpha1.ReasonCompleted, metav1.ConditionTrue)
 			m.Spec.State = migrationv1alpha1.MigrationStateRunning
 			if err := r.Update(ctx, m); err != nil {
 				t.Fatal(err)
