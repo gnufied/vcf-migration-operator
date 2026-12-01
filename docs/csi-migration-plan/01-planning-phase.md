@@ -20,14 +20,17 @@ and cutover belong to the later phases in the [end-to-end plan](../plans/csi-vol
 
 ## 1. State semantics
 
-VMO never writes `spec.state`. For storage migration, use `Planning` to review
-the results before setting `Running`, as required by the enhancement. The
-current controller does not enforce that review step: setting `Running`
-directly still runs the planning checks and does not report `PlanningRequired`.
+VMO never writes `spec.state`. With storage migration enabled, setting
+`Running` before an explicit `Planning` pass succeeds reports `Ready=False`,
+reason `PlanningRequired`, without running preflight or starting execution.
+`StoragePlanned=True` with reason `Completed` admits revalidation in `Running`.
+Reason `NotConfigured` does not count as a successful storage plan. If
+revalidation sets `StoragePlanned=False`, go back to `Planning` to resolve
+the blocker and complete the checks again.
 
 - `Pending` (default): no migration workflow runs.
 - `Planning`: stops after the planning conditions without setting `startTime`.
-- `Running`: before execution starts, runs or revalidates planning. If
+- `Running`: after any required explicit planning pass, revalidates planning. If
   `migrateStorage: true` and planning succeeds, sets `Ready=False` with reason
   `StorageExecutionUnsupported` and leaves `StoragePlanned=True`. This happens
   even with zero inventoried volumes, before `startTime` or any disruptive
@@ -74,7 +77,7 @@ and ignores stale-generation updates. Before execution, a newer generation may
 downgrade a successful planning condition. A same-generation refresh may
 downgrade `StoragePlanned=True` only if the committed condition still matches
 the snapshot used by this reconcile. The merge also lets
-`PlanningAfterStart` or `StorageExecutionUnsupported` replace `Ready=True`
+`PlanningAfterStart`, `PlanningRequired`, or `StorageExecutionUnsupported` replace `Ready=True`
 when rejecting a newer spec generation.
 
 Before recording the first `startTime`, the status writer checks that the
@@ -325,8 +328,8 @@ does not list Namespace objects.
   writes and the first `startTime` against stale results.
 - [x] Cover refresh, execution guards, and `startTime` ordering in
   [controller tests](../../internal/controller/storage_planning_test.go).
-- [ ] Require successful `Planning` before a storage-enabled start.
-- [ ] Test that a direct start in `Running` reports `PlanningRequired` and leaves `startTime` unset.
+- [x] Require successful `Planning` before a storage-enabled start.
+- [x] Test that a direct start in `Running` reports `PlanningRequired` and leaves `startTime` unset.
 - [ ] Compare inventory with the reviewed plan on transition to `Running`;
   require another review for a new or replaced PVC or PV. Checks before later
   disruptive transitions belong to execution.
