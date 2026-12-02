@@ -1,68 +1,86 @@
 # 02: Target preparation and precopy
 
 **Status: proposed.** With `spec.migrateStorage: true`, the controller today
-requires a successful explicit planning pass and still stops at
-`StorageExecutionUnsupported` after revalidation. This plan covers the node replacement
-workflow from the customer's `spec.state: Running` change through
+requires successful `Planning`, then refreshes namespace storage plans in
+`Running` and stops at `StorageExecutionUnsupported` when they have no
+blockers. This plan covers the node replacement workflow
+from target worker preparation through
 `StorageWorkloadMigration.status.phase: AwaitingQuiesce` in each planned
 namespace. At that handoff, every volume has a verified target and either a
 completed seed copy or a recorded reason to skip it. **The original PVC is
-still bound and the source is authoritative.**
+still bound and the source is authoritative.** In a build that stops at
+Phase 02, this handoff does not ask the customer to quiesce workloads.
 
 Design: [vSphere Storage Transfer with VMO](../plans/csi-volume-migration-plan.md).
-Prerequisite: [01: Planning Phase](01-planning-phase.md). The sections below
-propose implementation details; the [checklist](#implementation-checklist)
-distinguishes existing pieces from work to do.
+Prerequisite: [Phase 01](01-planning-phase.md) owns storage eligibility and
+discovery. Phase 02 owns live target preparation, precopy, and
+the stop at `AwaitingQuiesce`. The [checklist](#implementation-checklist)
+distinguishes existing pieces from proposed work.
 
-## 1. Admit the reviewed plan
+## 1. Start the storage workflow
 
-A successful `StoragePlanned` condition with reason `Completed` now gates
-entry to revalidation in `Running`. It does not identify the inventory that
-passed. Before enabling execution, phase 01 must also persist the inventory and inputs
-that passed the check. On `Running`, compare against that record *before*
-the current refresh can overwrite it and before `startTime` or infrastructure
-changes.
+Use the live [Phase 01 inventory](01-planning-phase.md#plan-freshness) and keep
+discovering source volumes during `Running`. Before making infrastructure
+changes, persist `status.startTime` and the choice of the storage workflow.
+Verify that the migration UID, spec, and `Running` state are still current
+and that deletion has not started.
 
-The record must identify the migration UID, expected SWMs and source PVC/PV
-UIDs and handles, resolved target domains/classes and mover methods. The
-`Planning` → `Running` state change itself must not invalidate it. Rerun the
-planning checks, including phase 01's outstanding mapped-class, ephemeral
-volume, and aggregate capacity checks. Report `PlanningRequired` for a
-direct start. A missing SWM, a new or replaced source volume, or a changed
-storage input requires another review. A changed Pod owner alone does not.
-
-Keep the existing guard for deployments without the phase-02 execution path.
-Enable that path only with both the entry check and the downstream stop in
-section 2 in place. `migrateStorage: false` keeps the existing compute path.
+Keep the existing `StorageExecutionUnsupported` guard until this path
+and its stop below are both ready. Migrations that never entered storage
+execution keep the compute-only behavior when `migrateStorage` is false.
 
 ## 2. Create target capacity without retiring source workers
 
 In the [migration reconciler](../../internal/controller/vmwarecloudfoundationmigration_controller.go),
 `ensureWorkloadMigrated` already creates mapped target worker MachineSets and
 waits for Machines and Nodes. It then calls `ensureCPMSUpdated` or resumes
-`ensureWorkloadMigratedRolloutAndScaleDown`. Split at **worker readiness**,
-before either branch, including on restart:
+`ensureWorkloadMigratedRolloutAndScaleDown`. Extract the shared worker
+preparation and readiness steps so storage execution can use them without
+entering either continuation.
 
-1. After admission, persist `startTime` using the existing execution check.
-   Run `DestinationInitialized` and `MultiSiteConfigured`; both vCenters
-   must remain available to CSI.
+After restart, the recorded workflow selects the storage path **before**
+selecting the compute workflow (including VMotion) or skipping steps based
+on completed conditions. Clearing `migrateStorage`, changing the engine,
+an existing `WorkloadMigrated=True`, or an already-updated CPMS cannot send
+a running storage migration down the compute path.
+
+1. After recording the start, run `DestinationInitialized` and
+   `MultiSiteConfigured`; both vCenters must remain available to CSI.
 2. Reuse target MachineSet creation and readiness checks. Label source and
    target Nodes and MachineSet templates with `migration.openshift.io/site`
    set to `<migration-uid>-source` or `<migration-uid>-target`. Classify a
    Node by its Machine's vCenter, not by its name or a preexisting label.
    Refuse conflicting ownership. Recheck replacement Nodes before use.
+   A site label does not constrain ordinary workloads. Before opening target
+   workers to scheduling, verify that workloads can only land where their
+   source volumes can attach, or fence target workers from those workloads.
+   For example, apply a dedicated taint in the target MachineSet template
+   and verify affected workloads do not tolerate it. Do not rely on source
+   PV node affinity where it is absent or change namespace selectors.
 3. Publish a proposed `TargetCapacityReady` condition: for every planned
    target failure domain there is a Ready, schedulable target worker with
-   matching site, region/zone and a registered vSphere CSI driver. MachineSet
-   replica counts alone do not satisfy this check. Wait with the missing
-   domain in the condition message. Do not change Namespace selectors.
-4. Drive storage while `WorkloadMigrated` remains incomplete. **Even when
-   every SWM is `AwaitingQuiesce`, do not fall through** to CPMS rollout,
-   source scale-down, `SourceCleaned` or `Ready=True`. Report how many
-   namespaces have reached the handoff. An empty, reviewed inventory creates
-   no SWMs or copies and must not bypass the phase-02 stop. Tie the gate to
-   the admitted execution record: clearing `migrateStorage` after admission
-   must not release it.
+   matching site, region/zone, CSI registration and advertised topology
+   keys, with the provisioner ready. MachineSet or driver Pod counts alone
+   do not establish readiness. Recheck on cordon, replacement, or CSI
+   topology loss and allow the condition to become false again after
+   start. Separately check whether the receiver can schedule in its own
+   namespace; report selector or taint conflicts without bypassing policy.
+4. Drive storage while `WorkloadMigrated` remains incomplete. The storage
+   path **always returns without entering compute continuation**: no CPMS
+   update, source scale-down, `SourceCleaned`, or `Ready=True`. Report how
+   many namespaces have reached the handoff. When all current SWMs are
+   `AwaitingQuiesce`, report `StorageExecutionUnsupported` for the next
+   step on a Phase 02-only build. An empty inventory creates no SWMs
+   or copies and reaches the same stop. Neither a timeout nor approval
+   releases it.
+
+During `Running`, the parent continues to discover source PVCs, including in
+new namespaces and when the initial inventory was empty. It creates or
+updates their SWMs and excludes verified migration targets from discovery.
+Before precopy, revalidate the namespace's live PVCs, bindings, and eligibility.
+A blocker pauses that namespace; other namespaces can continue. A blocked
+SWM prevents source worker drain and deletion until the blocker clears.
+New discoveries must preserve existing copy and cutover checkpoints.
 
 ## 3. API and controller ownership
 
@@ -75,22 +93,21 @@ in-flight copy.
 - **SWM (namespace progress).** The [current SWM](../../api/v1alpha1/storageworkloadmigration_types.go)
   accepts only `Planning` and has no `spec.actions`. Extend `status.phase`
   with `PreparingTargets`, `PreCopying`, `AwaitingQuiesce`, and `Failed`.
-  Keep the existing `status.conditions` for reasons, retries, and customer
-  actions; do not introduce a second phase field pending the enhancement's
-  API review. Persist the planned target StorageClass and concrete method
-  alongside each existing volume identity. Keep `spec.migrationRef`
-  immutable. Add the customer-owned `spec.actions.finalCopyApproved` flag
-  (default false) for the handoff; `validationApproved` belongs to later
-  validation. VMO never sets approvals. Even an early `true` cannot advance
-  this implementation beyond `AwaitingQuiesce`.
+  Keep the existing `status.conditions` for reasons and retries; do not
+  introduce a second phase field pending the enhancement's
+  API review. Use the target class and concrete method from the validated
+  namespace plan for each copy. Keep `spec.migrationRef`
+  immutable. Defer the customer approval API until final copy is available.
+  That phase must require fresh approval tied to the current handoff;
+  Phase 02 never acts on an early approval.
 - **VolumeCopy (one PVC's execution record).** Add a namespaced
   `migration.openshift.io/v1alpha1` CRD with a status subresource. The SWM
   controller creates one per inventoried PVC, with a deterministic name
-  derived from the source UID and a controller owner reference to the SWM.
-  Proposed immutable spec: planned `sourcePVC` and `sourcePV` references
+  derived from the source UID. The immutable spec includes the SWM name
+  and UID, the planned `sourcePVC` and `sourcePV` references
   (including the handle), `targetFailureDomain`, `targetStorageClassName`
   and `method`. The method is concrete (`Rsync`), never `Auto`. On name
-  collision verify owner UID **and** immutable spec; do not adopt by name.
+  collision verify the SWM UID **and** immutable spec; do not adopt by name.
 - **Copy status.** Record target PVC/PV names and UIDs, verified target
   handle, placement, and conditions for target readiness and seed result.
   Keep pass ID, transfer resource identities, and last successful pass
@@ -99,19 +116,44 @@ in-flight copy.
   The VolumeCopy controller owns these writes; the SWM controller aggregates
   them. Events supplement status.
 
-The SWM cannot be owned across namespaces by the VCFM; verify
-`migrationRef.name` and UID against the live parent. The VolumeCopy owns
-its temporary PVC and transfer resources **in the same namespace**, not the
-original PVC or cluster-scoped PVs. Watch SWM and copy status and owned
-resources to requeue their controllers; periodically reconcile external
-state such as CNS. Register the new types/controllers and generate CRDs,
-DeepCopy methods and RBAC. Customers need to read copies and update SWM
-actions, not edit copy specs or write status.
+The SWM cannot be owned across namespaces by the VCFM. Before mutating,
+child controllers verify the live parent's name and UID, the owning SWM
+where applicable, and the parent's current permission and readiness for
+that step.
+Watch SWMs, copies, and their associated resources; periodically reconcile
+external state such as CNS. Register the types and generate CRDs, DeepCopy
+methods, and least-privilege RBAC. Customers need read access to progress,
+not write access to copy specs or status.
+
+### Retention and release
+
+Separate disposable transfer resources from recoverable data and records.
+The VolumeCopy can own same-namespace transport resources, but SWM deletion
+must not garbage-collect the VolumeCopy or its verified target PVC. Track
+those resources by recorded identities rather than cascading owner
+references. Never own the original PVC or a cluster-scoped PV.
+
+Direct deletion requests for active SWMs, VolumeCopies, and target PVCs
+must stop the affected operation rather than act as consent to discard
+state. Protect active records and claims with a retention policy that
+requires explicit release; ordinary SWM access should not grant deletion
+of active plans. Phase 01 requires `Retain` on the target StorageClass;
+Phase 02 verifies it on the bound PV. Do not count a target as recoverable
+if retention cannot be established. An administrator's permission to
+delete the parent record is not permission to discard the targets.
+
+A namespace can be removed, so namespaced status and PVCs are not a
+recovery guarantee. Before allowing a write to a verified target, persist
+its source and target identities and backend handle in a protected record
+outside the workload namespace. Update that record with the pass
+disposition as it changes, and keep it through parent deletion until
+explicit release. Phase 02 does not automatically recreate a removed
+namespace or rebind its claims.
 
 ## 4. VolumeMover contract
 
 Use the [enhancement's mover interface](../plans/csi-volume-migration-plan.md#using-volumemover-to-support-pluggable-data-moving-strategy).
-Resolve `Auto` and explicit `Rsync` to the rsync mover during Planning.
+Phase 01 validates mover capabilities and resolves the concrete method.
 Dispatch execution by the **persisted** `VolumeCopy.spec.method`; never
 choose a new method on retry. The proposed phase-02 subset is:
 
@@ -119,7 +161,6 @@ choose a new method on retry. The proposed phase-02 subset is:
 type PreCopyMover interface {
     Method() migrationv1alpha1.VolumeCopyMethod
     Capabilities() MoverCapabilities
-    Validate(ctx context.Context, plan VolumePlan) []Blocker
     Prepare(ctx context.Context, vc *migrationv1alpha1.VolumeCopy) (StepResult, error)
     PreCopy(ctx context.Context, vc *migrationv1alpha1.VolumeCopy) (StepResult, error)
 }
@@ -128,20 +169,41 @@ type PreCopyMover interface {
 `VolumeMover` can embed this subset and add the designed `FinalCopy`,
 `Release`, and `TargetVolume` operations when implementing cutover. Phase 02
 requires only the subset; an unimplemented operation must never report
-success. `Validate` is read-only. Capabilities declare supported access and
-volume modes, whether online precopy is supported, and whether the method
+success. Capabilities declare supported access and volume modes, whether
+online precopy is supported, and whether the method
 consumes the source (rsync does not). `StepResult` distinguishes done,
 waiting/requeue, and an explicit precopy skip with a reason. Errors are not
 skips. Each call reconciles a bounded step against live objects and recorded
 identities rather than blocking a reconcile until rsync exits.
 
-Implement the rsync adapter using
+Evaluate the rsync adapter using
 [`migtools/pvc-transfer`](https://github.com/migtools/pvc-transfer) as a Go
-library. Pin a compatible revision and verify which primitives it supplies
-for sender/receiver placement, read-only source mounts, authenticated
-transport, and observing pass completion. Keep Kubernetes ownership, site
-verification, and checkpoint decisions in VMO. Do not register a
-`CnsRelocateVolume` mover in this phase.
+library. Pin a compatible revision only after verifying its primitives
+against the placement, ownership, read-only mount, authenticated transport,
+and pass completion requirements below. The [reviewed revision of
+`pvc-transfer`][pvc-transfer-reviewed] can start an ungated daemon, rewrite
+owner references on matching resources, select a completion by label, and
+does not set read-only at both source mount layers. Do not use those
+behaviors as-is: use corrected primitives or keep those operations in
+VMO. VMO owns identity checks, site verification, and checkpoints. Do not
+register a `CnsRelocateVolume` mover in this phase.
+
+[pvc-transfer-reviewed]: https://github.com/migtools/pvc-transfer/tree/bc88d2ccd671ac9acd61f3d59a8c15b175165c6d
+
+### Transfer access
+
+Before enabling rsync, define a dedicated transfer ServiceAccount and the
+minimum OpenShift SCC permissions it needs. Ordinary tenant Pods must
+not be able to use those elevated permissions. Establish which UID/GID,
+SELinux, `fsGroup`, root-squash, and filesystem metadata behaviors the
+mover supports. Never change source ownership or relabel the source to
+make a read work. Require authenticated transport with credentials scoped
+to the pass and its endpoints; account for namespace NetworkPolicy rather
+than bypassing it. Verify the contract under real OpenShift admission
+with private files and a default-deny NetworkPolicy. If the mover cannot
+perform the eventual authoritative copy, its capabilities must not allow
+that configuration in Phase 01. A seed skip only covers cases where the
+online pass is unsafe or unsupported.
 
 ## 5. Prepare and verify each target
 
@@ -149,27 +211,31 @@ When the parent permits execution, advance an SWM to `PreparingTargets`.
 Recheck the namespace's source set against its plan; verify the live
 bidirectional PVC/PV binding, UIDs and handle. Exclude migration-created
 target claims from source enumeration only after verifying their identities
-and ownership chain. Otherwise the second reconcile could mistake a new
-target for an unreviewed source.
+and association with the admitted copy. While an expected target is still
+being verified, wait before declaring the inventory clean; do not exclude
+claims by name or label alone.
 
 For each VolumeCopy, `Prepare` performs these idempotent steps:
 
-1. Verify the resolved target class, its policy and the target datastore.
-   In particular, check the CSI operator's default policy now that multi-site
-   is configured; Planning deliberately deferred this lookup. Wait for CSI
-   configuration and topology tags to converge rather than provisioning on
-   an unverified site.
-2. Create or recover the owned temporary filesystem PVC using the resolved
-   target class and compatible access modes, sized for at least the source
-   PV capacity and PVC request. For `WaitForFirstConsumer`, schedule the
-   receiver with required target site **and** resolved failure-domain
-   constraints so it drives provisioning. Do not set `nodeName` to bypass
-   the scheduler. For RWX, verify the target can provision a file volume.
-3. Before enabling any data transfer, verify the receiver's actual Node →
-   Machine → vCenter identity and domain, the PVC/PV binding and UIDs,
-   capacity, CSI driver, handle and PV topology. Verify through a target CNS
-   lookup that the handle belongs to the expected vCenter and datastore
-   and is distinct from the source. A bound PVC alone is not proof.
+1. Verify the live target class, policy, and datastore against the
+   admitted inputs; do not select substitutes. Check the CSI operator's
+   default policy now that multi-site is configured; Planning deliberately
+   deferred this lookup. Wait for CSI configuration and topology tags to
+   converge rather than provisioning on an unverified site.
+2. Create or recover the owned temporary filesystem PVC using the admitted
+   target class, size, and compatible access modes. For
+   `WaitForFirstConsumer`, use an inert binder Pod or a gated receiver that
+   cannot accept transfer data or write application data. Set both required
+   target site and resolved domain constraints and let the scheduler place
+   it; do not set `nodeName`. For an admitted RWX volume, verify the
+   provisioned target is a file volume.
+3. Verify actual placement (Node → Machine → vCenter and domain), PVC/PV
+   binding and UIDs, capacity, CSI driver, handle, PV topology, and reclaim
+   policy. Verify through target CNS that the handle belongs to the
+   expected vCenter and datastore and is distinct from the source. A bound
+   PVC alone is not proof. If the binder and eventual receiver differ,
+   check the receiver's actual placement and binding again before opening
+   it for transfer; do the same for any replacement receiver.
 4. Persist the verified target identity on the VolumeCopy. A missing
    dependency is a wait; a conflicting owner, binding or backend identity
    blocks writes and names the offending object in status. Never repair a
@@ -184,72 +250,97 @@ without counting their allocation twice. Insufficient capacity remains a
 reported wait. Limit concurrent senders and receivers to bound load on live
 applications.
 
-Mount the original PVC read-only on a positively identified source Node;
-write only to the verified temporary target via the receiver. For online
-RWO, co-locate the reader with the current mounting Node; never detach a
-live workload's disk to seed it. Skip online precopy for RWOP in use, for
-a mover without precopy capability, or if a safe online mount is impossible.
-Record the specific skip reason per copy. For RWX, check source placement
-and access independently of target placement. No source workload is scaled,
-rescheduled, or asked to stop for this pass.
+Set read-only at both the sender's PVC volume source and container mount
+before creating the Pod. Write only to the verified temporary target via
+the receiver. For online RWO, check live Pods and relevant VolumeAttachments
+and co-locate the reader with the current mounting Node. Recheck on workload
+replacement or movement. If the reader would pin the disk to the old Node,
+stop the pass and release the reader; never detach a live workload's disk
+to seed it. Skip online RWOP if the reader could exclude a running or
+returning application. Also skip when a supported mover cannot seed online
+or no safe online mount is possible. Record the reason per copy. For RWX,
+verify source placement and access independently of target placement. This
+pass does not scale, reschedule, or ask workloads to stop.
 
-Record a successful rsync exit for the pass against its source and target
-identities. A timeout, `NoSpace`, Pod loss, or transfer error is not a
-completed seed: retain the target and retry safely or surface a blocker.
-Concurrent application writes mean that even a successful seed is **not**
-a consistent final copy.
+Persist pass intent with its ID and source and target identities before
+launching transfer resources. Before reusing any child, match its owner UID
+and expected spec against the recorded pass; do not adopt by name or label.
+Record the actual sender and receiver Pod UIDs and verify the pass and
+endpoints before opening the receiver for writes. Accept success only from
+a successful exit for those recorded identities, not from an older Pod
+with matching labels. A timeout, `NoSpace`, Pod loss, or transfer error is
+not a completed seed. Keep the target and retry only once the old writer
+is confirmed stopped or fenced from the target. An unreachable Node or a
+missing Pod object alone is not that confirmation. Even a successful seed
+is **not** a consistent final copy while applications are writing.
 
 Set an SWM to `AwaitingQuiesce` when every expected VolumeCopy has a verified
 target and a successful or explicitly skipped seed, and its seed process
-has stopped. If all skip, transition directly from `PreparingTargets`. The
-SWM condition tells the customer which namespace is ready for quiescence
-and which copies were skipped. Other namespaces progress independently. The
-next phase owns quiescence verification and authoritative copy; reaching this
-handoff does not attest that applications have stopped.
+has stopped. If all skip, transition directly from `PreparingTargets`.
+Other namespaces progress independently. The condition reports which copies
+were seeded or skipped and tells customers: **keep workloads running; final
+copy is unavailable in this build, and no quiescence or approval is
+requested.** The next phase owns quiescence verification and authoritative
+copy.
 
-On pause or deletion, stop scheduling new work; preserve source bindings,
-verified targets, and checkpoints. Before each mutating step, re-read parent
-permission and object identities. On resume or controller restart, inspect
-the recorded pass and live Pods before starting another writer. If identity
-changes after execution has begun, stop that operation and preserve its
-records for explicit recovery. Retriable failures stay in the current phase
-with a reason; use `Failed` for an unrecoverable conflict. No timeout or
-approval releases the source-worker gate.
+On pause or deletion, stop scheduling new work and request that active
+passes stop. Allow only the work needed to stop or fence them and record
+their disposition. Preserve source bindings, verified targets, and
+checkpoints under the retention rules in section 3. Before each mutating
+step, re-read parent permission and object identities. On resume or
+restart, reconcile recorded intent with live resources before starting
+another writer. If an identity changes after execution begins, stop the
+affected operation and preserve its records for explicit recovery.
+Retriable failures stay in the current phase with a reason; use `Failed`
+for an unrecoverable conflict.
 
 ## Implementation checklist
 
-### Reviewed plan and compute gate ([§1](#1-admit-the-reviewed-plan), [§2](#2-create-target-capacity-without-retiring-source-workers))
+### Storage workflow and compute gate ([§1](#1-start-the-storage-workflow), [§2](#2-create-target-capacity-without-retiring-source-workers))
 
 - [x] On the existing compute path, create mapped target MachineSets and
   wait for worker Machines and Nodes in `ensureWorkloadMigrated`.
-- [ ] Consume phase 01's durable reviewed plan at `Running`; refuse absent,
-  blocked or changed plans before enabling the new execution path.
-- [ ] Split target worker readiness from CPMS rollout and source retirement;
-  publish storage capacity readiness by domain and gate the downstream path.
-- [ ] Label and verify site identity on MachineSet templates and Nodes, including replacements.
-- [ ] Test direct start, inventory drift, stale labels and missing/cordoned
-  target Nodes. Test restart with CPMS already updated, zero SWMs, and all
-  SWMs waiting: none may trigger source scale-down. Keep compute-only coverage.
+- [ ] Record storage workflow choice with `startTime` and dispatch storage
+  before the compute path. Test that a concurrent spec change rejects
+  the commit. Test restart right after the commit, cleared opt-in, changed
+  engine, stale `WorkloadMigrated=True`, already-updated CPMS, empty
+  inventory, and all SWMs waiting. None may reach compute continuation.
+  Keep compute-only regression coverage.
+- [ ] Label and verify Nodes and MachineSet templates, including replacements.
+  Fence affected source workloads from ineligible target Nodes. Test live
+  readiness with cordoned Nodes, stale labels, missing CSI topology, and
+  a namespace selector that excludes every target.
+- [ ] Refresh live source inventory after start and revalidate each namespace
+  before precopy. Test that new namespaces or PVCs update SWMs, and that a
+  new namespace blocker stops source worker drain while other namespaces progress.
 
 ### APIs and reconcilers ([§3](#3-api-and-controller-ownership))
 
 - [x] Expose the storage opt-in, strategy and class mappings on VCFM, and
   namespace inventory plus an immutable migration reference on SWM.
-- [ ] Extend SWM status and actions; add and register the VolumeCopy API,
+- [ ] Extend SWM status; add and register the VolumeCopy API,
   scheme, generated manifests, status subresource and least-privilege roles.
-- [ ] Wire SWM and VolumeCopy watches, identity checks and status aggregation.
-- [ ] Use envtest to verify immutable specs, per-namespace ownership, status
-  updates, collision rejection, and the hard stop despite an early approval.
+- [ ] Wire watches, verify parent and SWM identities, and aggregate
+  copy status. Use envtest for immutable specs, status updates, namespace
+  boundaries, and collision rejection.
+- [ ] Implement and test retention and explicit release. Exercise real
+  garbage collection and PV reclaim for direct child deletion, authorized
+  parent deletion, and namespace termination; verify the external recovery
+  record and retained disk remain available.
 
 ### Mover and verified target provisioning ([§4](#4-volumemover-contract), [§5](#5-prepare-and-verify-each-target))
 
-- [ ] Define the mover contract and step results; connect read-only planning
-  validation and concrete method resolution to execution dispatch.
-- [ ] Pin and integrate `pvc-transfer`; implement rsync `Prepare` with WFFC
-  receiver placement, deferred policy checks and target CNS verification.
+- [ ] Define the execution mover contract and step results; dispatch by
+  the concrete method validated for the namespace.
+- [ ] Verify and pin compatible `pvc-transfer` primitives or implement the
+  missing safeguards in VMO. Implement inert WFFC binding, verified
+  receiver placement, deferred policy checks, and target CNS verification.
 - [ ] Test retries after each resource creation and after binding but before
-  status persistence. Reject wrong vCenter, domain, policy, capacity, handle
-  or owner without starting a writer.
+  status persistence, including receiver replacement. Reject wrong vCenter,
+  domain, policy, capacity, handle, or owner without enabling writes.
+- [ ] Verify the transfer SA/SCC, metadata behavior, and authenticated
+  transport under real OpenShift admission with private files and a
+  default-deny NetworkPolicy.
 
 ### Precopy and customer handoff ([§6](#6-seed-copies-and-hand-off-the-namespace))
 
@@ -257,10 +348,14 @@ approval releases the source-worker gate.
   rsync `PreCopy`, pass recovery and explicit skip results.
 - [ ] Drive each SWM to `AwaitingQuiesce` only on the per-volume evidence
   above; expose progress and failures on SWM and VolumeCopy status.
-- [ ] Test RWO co-location, RWOP skip, all-skipped and mixed namespaces;
-  simulate low space, transfer failure, pause and restart during a pass.
-  Verify no second writer, false completion, rebind or source deletion.
-- [ ] Exercise two-vCenter end-to-end cases from the master plan: single-zone
-  and zonal targets, RWX file volumes, CSI-migrated in-tree sources, and a
-  datastore-pinned source class mapped to a suitable target. Verify applications
-  can still use the original PVCs at the handoff.
+- [ ] Test RWO co-location and app Pod replacement mid-pass, RWOP skip,
+  and all-skipped and mixed namespaces. Test pause, deletion, or restart
+  mid-pass, low space, transfer failure, crash before Pod UID persistence,
+  an unreachable Node, a colliding child, and stale success. Verify no
+  overlapping writer, false completion, rebind, or source deletion.
+- [ ] Test the customer-facing handoff for seeded and all-skipped namespaces:
+  no downtime requested, and early approval cannot advance execution.
+- [ ] Exercise single-zone and zonal two-vCenter setups with supported
+  volumes and suitable target class mappings. Verify applications can
+  still use and remount their original PVCs after multi-site configuration
+  and at the handoff.

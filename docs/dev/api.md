@@ -81,15 +81,17 @@ The wider transition-hardening work is described in the
 
 ### StorageMigrationSpec
 
-- `dataMigrationStrategy` (`VolumeDataMigrationStrategy`, optional, default `Auto`): how volume data is moved. Accepts `Auto` or `Rsync`; `CnsNative` is reserved and cannot currently be selected.
+- `dataMigrationStrategy` (`VolumeDataMigrationStrategy`, optional, default `Auto`): how volume data is moved. Accepts `Auto` or `Rsync`; `CnsNative` is reserved and cannot currently be selected. Planning resolves both `Auto` and `Rsync` to the `Rsync` mover, recorded per volume in the StorageWorkloadMigration.
 - `storageClassMapping` (`[]StorageClassMapping`, optional): see [StorageClass Mapping](#storageclass-mapping).
 
 ### StorageClass Mapping
 
 `spec.storage.storageClassMapping` optionally maps source StorageClass names to
 target StorageClass names for destination PVC provisioning. It is intended for
-in-tree vSphere source classes and classes pinned to source datastores. With no
-matching entry, the destination uses the source PVC's StorageClass.
+Immediate-binding classes and classes pinned to source datastores. With no
+matching entry, the destination uses the source PVC's StorageClass. A mapping
+does not make in-tree or CSI-migrated source volumes eligible; planning blocks
+them until multi-vCenter remount support is verified.
 
 Each entry requires `source` and `target`, both valid StorageClass names of 1–253
 characters. Sources must be unique; multiple sources may share a target, and a
@@ -108,9 +110,13 @@ spec:
 ```
 
 Planning blocks the plan with `StorageClassMappingTargetMissing` when a mapped
-target StorageClass does not exist. Planning and execution do not yet apply the
-mapping or validate target StorageClass suitability, so per-volume StorageClass
-blockers still report the source class.
+target StorageClass does not exist. Per-volume StorageClass checks apply to the
+effective target class (the mapped target, or the source class when unmapped):
+it must use the `csi.vsphere.vmware.com` provisioner, `WaitForFirstConsumer`
+binding, `reclaimPolicy: Retain`, a `storagepolicyname` compatible with the
+target datastore, and topology or `datastoreurl` constraints that allow the
+planned target failure domain and datastore. See
+[01: Planning Phase](../csi-migration-plan/01-planning-phase.md#33-per-volume-checks).
 
 ### MigrationState Enum
 
@@ -233,7 +239,15 @@ the operator removes planning-phase objects itself:
 A failure to resolve consumers or write the plan for one namespace, for example because the
 namespace is terminating, becomes a plan blocker (`ConsumerResolutionFailed`,
 `NamespaceTerminating`, or `StoragePlanWriteFailed`) and the remaining namespaces are still
-planned. Generic ephemeral volumes are not planned because they are recreated with their Pod.
+planned. Generic ephemeral volumes are inventoried and blocked with
+`EphemeralVolumeUnsupported`.
+
+Each `status.volumes[]` entry records the source PVC and PV identities, the
+resolved `target` (server, datastore, effective StorageClass name and UID,
+storage policy, and planned capacity), and the concrete `dataMigrationMethod`.
+`Planning` and pre-start `Running` both refresh these objects from the live
+inventory. Volume blockers are reported on the affected SWM and summarized
+on the parent. Fixes are picked up while the migration is still in `Running`.
 
 ### VSpherePlatformFailureDomainSpec (from openshift/api configv1)
 
@@ -269,6 +283,7 @@ planned. Generic ephemeral volumes are not planned because they are recreated wi
 | `Accepted` | Admission gate: `True` for the singleton instance (`openshift-vcf-migration/cluster`), `False` for unsupported object names or namespaces, and `False` with `DeletionBlocked` while deletion is retained |
 | `InfrastructurePrepared` | Preflight checks passed, migration path validated |
 | `StoragePlanned` | Storage inventory and target resolution have no blockers; `True` with reason `NotConfigured` when `migrateStorage` is `false` |
+| `StoragePlanningAccepted` | Records that a storage-enabled migration entered `Running` with `StoragePlanned=True` and reason `Completed`. Later live blockers do not revoke it. |
 | `DestinationInitialized` | Target vCenter folders and topology tags created |
 | `MultiSiteConfigured` | Cluster recognizes both vCenters |
 | `WorkloadMigrated` | Workers created on target, control plane rolled out, source scaled to 0 |
@@ -282,6 +297,8 @@ planned. Generic ephemeral volumes are not planned because they are recreated wi
 `Paused` is applied to the `Ready` condition while `spec.state` is `Paused` (message explains how to resume); it is cleared and replaced with `Progressing` when the migration is resumed.
 
 `PlanningAfterStart` is applied to `Ready` when `spec.state` is set to `Planning` or `Pending` after the migration has started, including after completion.
+
+`PlanningRequired` is applied to `Ready` when `Running` is requested with storage enabled before storage planning has passed. Set `spec.state: Planning` and wait for `StoragePlanned=True` with reason `Completed`.
 
 `StorageExecutionUnsupported` is applied to `Ready` when `migrateStorage` is `true` and the workflow reaches the first disruptive condition, because storage migration execution is not implemented yet.
 

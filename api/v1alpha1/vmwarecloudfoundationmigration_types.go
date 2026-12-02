@@ -1016,14 +1016,16 @@ const (
 type StorageMigrationSpec struct {
 	// DataMigrationStrategy defines how VMO will move the data.
 	// When omitted, defaults to Auto. CnsNative is not currently supported.
+	// Planning currently resolves both Auto and Rsync to the Rsync mover.
 	// +optional
 	// +kubebuilder:default=Auto
 	DataMigrationStrategy VolumeDataMigrationStrategy `json:"dataMigrationStrategy,omitempty"`
 
 	// StorageClassMapping maps source StorageClasses to target StorageClasses for
 	// provisioning destination PVCs. An unmapped source uses the same StorageClass.
-	// This allows in-tree or datastore-pinned source classes to use a suitable
-	// vSphere CSI target class. Each source may appear only once; multiple sources
+	// This allows Immediate-binding or datastore-pinned source classes to use a
+	// suitable vSphere CSI target class; it does not make in-tree or CSI-migrated
+	// source volumes eligible. Each source may appear only once; multiple sources
 	// may share a target. Existing source PVCs and StorageClasses are not modified.
 	// +optional
 	// +listType=map
@@ -1059,6 +1061,10 @@ const (
 	// ConditionStoragePlanned indicates storage inventory has no migration blockers.
 	ConditionStoragePlanned = "StoragePlanned"
 
+	// ConditionStoragePlanningAccepted records that the migration entered Running
+	// after successful storage planning. Live blockers are reported by StoragePlanned.
+	ConditionStoragePlanningAccepted = "StoragePlanningAccepted"
+
 	// ConditionDestinationInitialized indicates the target vCenter has all required assets
 	// (VM folders, region/zone tags).
 	ConditionDestinationInitialized = "DestinationInitialized"
@@ -1089,7 +1095,7 @@ const (
 const (
 	// ReasonPlanning indicates non-disruptive checks are running.
 	ReasonPlanning = "Planning"
-	// ReasonPlanningRequired indicates storage migration must complete an explicit Planning pass before Running.
+	// ReasonPlanningRequired indicates storage planning must pass before entering Running.
 	ReasonPlanningRequired = "PlanningRequired"
 	// ReasonWaitingOnRunningAfterPlanning indicates the plan is ready for customer review.
 	ReasonWaitingOnRunningAfterPlanning = "WaitingOnRunningAfterPlanning"

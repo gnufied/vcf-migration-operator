@@ -245,7 +245,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) Reconcile(ctx context.Context
 		if complete || adminAllowed {
 			// StorageWorkloadMigrations live in workload namespaces and cannot be
 			// owned by this namespaced object, so release them explicitly.
-			if err := r.StorageController.DeleteStaleStoragePlans(ctx, migration, nil /* plan */); err != nil {
+			if err := r.StorageController.ForMigration(migration).DeleteStaleStoragePlans(ctx, nil /* plan */); err != nil {
 				return ctrl.Result{}, fmt.Errorf("releasing storage plans: %w", err)
 			}
 			if err := r.updateRetentionFinalizer(ctx, migration); err != nil {
@@ -297,13 +297,15 @@ func (r *VmwareCloudFoundationMigrationReconciler) runStateGuard(ctx context.Con
 		return true, nil
 	}
 
-	if isStoragePlanningRequired(migration) {
-		const reason = migrationv1alpha1.ReasonPlanningRequired
-		const message = "Set spec.state to Planning and wait for storage planning to complete before setting it to Running"
-		if util.SetCondition(migration, migrationv1alpha1.ConditionReady, metav1.ConditionFalse, reason, message) && r.Recorder != nil {
-			r.Recorder.Eventf(migration, nil, "Warning", reason, migrationv1alpha1.ConditionReady, "%s", message)
+	if state == migrationv1alpha1.MigrationStateRunning && migration.Spec.MigrateStorage && migration.Status.StartTime == nil {
+		if !acceptStoragePlanning(migration) {
+			const reason = migrationv1alpha1.ReasonPlanningRequired
+			const message = "Set spec.state to Planning and wait for StoragePlanned=True before setting it to Running"
+			if util.SetCondition(migration, migrationv1alpha1.ConditionReady, metav1.ConditionFalse, reason, message) && r.Recorder != nil {
+				r.Recorder.Eventf(migration, nil, "Warning", reason, migrationv1alpha1.ConditionReady, "%s", message)
+			}
+			return true, r.updateStatus(ctx, migration, baseStatus)
 		}
-		return true, r.updateStatus(ctx, migration, baseStatus)
 	}
 
 	if state == migrationv1alpha1.MigrationStatePlanning {
@@ -325,14 +327,21 @@ func (r *VmwareCloudFoundationMigrationReconciler) runStateGuard(ctx context.Con
 	return false, nil
 }
 
-func isStoragePlanningRequired(migration *migrationv1alpha1.VmwareCloudFoundationMigration) bool {
-	if migration.Spec.State != migrationv1alpha1.MigrationStateRunning || !migration.Spec.MigrateStorage || migration.Status.StartTime != nil {
+// acceptStoragePlanning records entry into Running after successful planning.
+// Later refreshes can report blockers without revoking that entry.
+func acceptStoragePlanning(migration *migrationv1alpha1.VmwareCloudFoundationMigration) bool {
+	planned := apimeta.FindStatusCondition(migration.Status.Conditions, migrationv1alpha1.ConditionStoragePlanned)
+	if planned == nil || planned.Reason == migrationv1alpha1.ReasonNotConfigured {
 		return false
 	}
-	// A successful plan from before the state transition admits revalidation,
-	// not execution. NotConfigured is not a successful storage plan.
-	planned := apimeta.FindStatusCondition(migration.Status.Conditions, migrationv1alpha1.ConditionStoragePlanned)
-	return planned == nil || planned.Status != metav1.ConditionTrue || planned.Reason != migrationv1alpha1.ReasonCompleted
+	if apimeta.IsStatusConditionTrue(migration.Status.Conditions, migrationv1alpha1.ConditionStoragePlanningAccepted) {
+		return true
+	}
+	if planned.Status != metav1.ConditionTrue || planned.Reason != migrationv1alpha1.ReasonCompleted {
+		return false
+	}
+	util.SetCondition(migration, migrationv1alpha1.ConditionStoragePlanningAccepted, metav1.ConditionTrue, migrationv1alpha1.ReasonCompleted, "Storage planning passed before entering Running")
+	return true
 }
 
 func isPlanningOrPausedReason(reason string) bool {
@@ -400,19 +409,21 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileWorkflow(ctx context
 		// VMotion does not run the storage workflow, even if a previous
 		// Planning pass used node replacement on this migration.
 		if state == migrationv1alpha1.MigrationStateRunning && migration.Spec.MigrateStorage {
-			r.StorageController.BlockUnsupportedStorageMigration(migration)
+			r.StorageController.ForMigration(migration).BlockUnsupportedStorageMigration()
 			return ctrl.Result{}, r.updateStatus(ctx, migration, baseStatus)
 		}
 		return r.reconcileVMotionWorkflow(ctx, migration, baseStatus, state)
 	}
 
-	storageCtrl := r.StorageController
+	storageCtrl := r.StorageController.ForMigration(migration)
 
 	// Walk conditions in order; execute work for the first non-True condition.
 	type conditionHandler func(context.Context, *migrationv1alpha1.VmwareCloudFoundationMigration) (ctrl.Result, error)
 	handlers := map[string]conditionHandler{
 		migrationv1alpha1.ConditionInfrastructurePrepared: r.ensureInfrastructurePrepared,
-		migrationv1alpha1.ConditionStoragePlanned:         storageCtrl.EnsureStoragePlanned,
+		migrationv1alpha1.ConditionStoragePlanned: func(ctx context.Context, _ *migrationv1alpha1.VmwareCloudFoundationMigration) (ctrl.Result, error) {
+			return storageCtrl.EnsureStoragePlanned(ctx)
+		},
 		migrationv1alpha1.ConditionDestinationInitialized: r.ensureDestinationInitialized,
 		migrationv1alpha1.ConditionMultiSiteConfigured:    r.ensureMultiSiteConfigured,
 		migrationv1alpha1.ConditionWorkloadMigrated:       r.ensureWorkloadMigrated,
@@ -436,7 +447,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileWorkflow(ctx context
 
 			// Check before skipping completed conditions: storage enabled on a
 			// started or completed migration must not fall through to completion.
-			if storageCtrl.BlockUnsupportedStorageMigration(migration) {
+			if storageCtrl.BlockUnsupportedStorageMigration() {
 				return ctrl.Result{RequeueAfter: storage.PlanningResync}, r.updateStatus(ctx, migration, baseStatus)
 			}
 		}
@@ -447,7 +458,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileWorkflow(ctx context
 
 		// Keep refreshing enabled storage plans until execution starts, even
 		// when StoragePlanned is already True: PVC inventory may have changed.
-		if condType == migrationv1alpha1.ConditionStoragePlanned && storageCtrl.ShouldRefreshPlan(migration) {
+		if condType == migrationv1alpha1.ConditionStoragePlanned && storageCtrl.ShouldRefreshPlan() {
 			skipCondition = false
 		}
 		if skipCondition {
@@ -486,8 +497,8 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileWorkflow(ctx context
 			r.Recorder.Eventf(migration, nil, "Warning", "ConditionFailed", "ConditionFailed", "Condition %s failed: %v", condType, err)
 		}
 
-		// Commit a successful plan together with the review or execution boundary.
-		// Persisting Ready=Planning here and PlanComplete below would cause
+		// Commit a successful plan together with the final Ready condition.
+		// Persisting Ready=Planning here and updating it below would cause
 		// unchanged inventory to trigger another reconcile through status events.
 		if err == nil && condType == migrationv1alpha1.ConditionStoragePlanned && isConditionComplete(migration, condType) {
 			continue
@@ -1741,14 +1752,8 @@ func (r *VmwareCloudFoundationMigrationReconciler) updateStatus(ctx context.Cont
 		if mergeInitialNodeMigrationPlan(migration, latest, baseStatus) {
 			hasChanges = true
 		}
-		// Worker MachineSet names are append-only: merge this reconcile's
-		// newly recorded names into latest so they persist before cleanup can
-		// delete the source MachineSets they were derived from.
-		for _, name := range migration.Status.WorkerMachineSetNames {
-			if !slices.Contains(latest.Status.WorkerMachineSetNames, name) {
-				latest.Status.WorkerMachineSetNames = append(latest.Status.WorkerMachineSetNames, name)
-				hasChanges = true
-			}
+		if mergeWorkerMachineSetNames(migration, latest) {
+			hasChanges = true
 		}
 
 		if !hasChanges && latest.Status.LastUpdateTime != nil {
@@ -1785,6 +1790,20 @@ func mergeInitialNodeMigrationPlan(migration, latest *migrationv1alpha1.VmwareCl
 	}
 	latest.Status.NodeMigration = migration.Status.NodeMigration.DeepCopy()
 	return true
+}
+
+// mergeWorkerMachineSetNames merges this reconcile's newly recorded worker
+// MachineSet names into latest. The names are append-only so they persist
+// before cleanup can delete the source MachineSets they were derived from.
+func mergeWorkerMachineSetNames(migration, latest *migrationv1alpha1.VmwareCloudFoundationMigration) bool {
+	changed := false
+	for _, name := range migration.Status.WorkerMachineSetNames {
+		if !slices.Contains(latest.Status.WorkerMachineSetNames, name) {
+			latest.Status.WorkerMachineSetNames = append(latest.Status.WorkerMachineSetNames, name)
+			changed = true
+		}
+	}
+	return changed
 }
 
 // mergeStartTime validates the execution boundary before recording the first start time.

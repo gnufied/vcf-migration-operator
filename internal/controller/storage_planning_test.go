@@ -11,9 +11,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	fakekube "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -29,6 +31,7 @@ import (
 	"github.com/openshift/vcf-migration-operator/internal/controller/storage"
 	"github.com/openshift/vcf-migration-operator/internal/storageplan"
 	"github.com/openshift/vcf-migration-operator/internal/util"
+	"github.com/openshift/vcf-migration-operator/internal/vsphere"
 )
 
 // planningFixture applies test-specific overrides before wiring the storage controller.
@@ -78,7 +81,7 @@ func planningFixture(t interface {
 	}
 	r := &VmwareCloudFoundationMigrationReconciler{Scheme: scheme, Recorder: events.NewFakeRecorder(100)}
 	util.SetCondition(m, migrationv1alpha1.ConditionInfrastructurePrepared, metav1.ConditionTrue, migrationv1alpha1.ReasonCompleted, "validated")
-	r.Client = clientfake.NewClientBuilder().WithScheme(scheme).WithObjects(m).WithStatusSubresource(m, &migrationv1alpha1.StorageWorkloadMigration{}).Build()
+	r.Client = clientfake.NewClientBuilder().WithScheme(scheme).WithObjects(m).WithStatusSubresource(m, &migrationv1alpha1.StorageWorkloadMigration{}).WithInterceptorFuncs(assignUIDOnCreate()).Build()
 	r.KubeClient = fakekube.NewClientset(
 		&corev1.PersistentVolume{
 			ObjectMeta: metav1.ObjectMeta{
@@ -97,6 +100,7 @@ func planningFixture(t interface {
 					Name:      "data",
 					UID:       "pvc-uid",
 				},
+				Capacity: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
 			},
 			Status: corev1.PersistentVolumeStatus{
 				Phase: corev1.VolumeBound,
@@ -106,7 +110,10 @@ func planningFixture(t interface {
 		&storagev1.StorageClass{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "thin-csi",
+				UID:  "thin-csi-uid",
 			},
+			Provisioner:       vsphereCSIDriverName,
+			ReclaimPolicy:     ptr.To(corev1.PersistentVolumeReclaimRetain),
 			VolumeBindingMode: ptr.To(storagev1.VolumeBindingWaitForFirstConsumer),
 			Parameters: map[string]string{
 				"storagepolicyname": "openshift-storage-policy-infra",
@@ -118,8 +125,42 @@ func planningFixture(t interface {
 	for _, apply := range configure {
 		apply(r, m)
 	}
-	r.StorageController = storage.NewStorageController(r.Client, r.APIReader, r.KubeClient, r.ConfigClient, r.DynamicClient, r.Recorder)
+	r.StorageController = newFixtureStorageController(r, &fakeTargetReader{freeSpace: 1 << 50})
 	return r, m
+}
+
+// newFixtureStorageController wires a storage controller to r's clients with
+// target vCenter reads served by reader.
+func newFixtureStorageController(r *VmwareCloudFoundationMigrationReconciler, reader storage.TargetReader) *storage.StorageController {
+	s := storage.NewStorageController(r.Client, r.APIReader, r.KubeClient, r.ConfigClient, r.DynamicClient, r.Recorder)
+	s.TargetReader = reader
+	return s
+}
+
+// assignUIDOnCreate assigns UIDs on create, as the API server does.
+func assignUIDOnCreate() interceptor.Funcs {
+	return interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if obj.GetUID() == "" {
+				obj.SetUID(uuid.NewUUID())
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	}
+}
+
+// fakeTargetReader serves target datastores and policies without a vCenter.
+type fakeTargetReader struct {
+	freeSpace int64
+	err       error
+}
+
+func (f *fakeTargetReader) GetDatastore(_ context.Context, fd *configv1.VSpherePlatformFailureDomainSpec) (vsphere.DatastoreInfo, error) {
+	return vsphere.DatastoreInfo{VCenter: fd.Server, ID: fd.Topology.Datastore, FreeSpace: f.freeSpace}, f.err
+}
+
+func (f *fakeTargetReader) IsPolicyCompatible(context.Context, *configv1.VSpherePlatformFailureDomainSpec, string) (bool, error) {
+	return true, f.err
 }
 
 func reconcilePlan(t *testing.T, r *VmwareCloudFoundationMigrationReconciler, m *migrationv1alpha1.VmwareCloudFoundationMigration) *migrationv1alpha1.VmwareCloudFoundationMigration {
@@ -242,6 +283,8 @@ func TestPlanningStopsAfterInventoryCreation(t *testing.T) {
 	}
 }
 
+// TestRunningBlockedPlan verifies that Running updates the SWM and retries
+// blockers without returning to Planning.
 func TestRunningBlockedPlan(t *testing.T) {
 	r, m := planningFixture(t)
 	m = reconcilePlan(t, r, m)
@@ -267,9 +310,11 @@ func TestRunningBlockedPlan(t *testing.T) {
 	for len(recorder.Events) > 0 {
 		<-recorder.Events
 	}
-	got = reconcilePlan(t, r, m)
-	requirePlanCondition(t, got, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonPlanningRequired, metav1.ConditionFalse)
-	requirePlanCondition(t, got, migrationv1alpha1.ConditionStoragePlanned, migrationv1alpha1.ReasonPlanBlocked, metav1.ConditionFalse)
+	again := reconcilePlan(t, r, m)
+	requirePlanCondition(t, again, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonPlanBlocked, metav1.ConditionFalse)
+	if again.ResourceVersion != got.ResourceVersion {
+		t.Fatal("unchanged blocker caused a status update")
+	}
 	if drainRecorder(recorder, "Migration is running") {
 		t.Fatal("unchanged blocked plan announced that the migration is running")
 	}
@@ -277,15 +322,12 @@ func TestRunningBlockedPlan(t *testing.T) {
 	if _, err := r.KubeClient.CoreV1().PersistentVolumes().Update(context.Background(), pv, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	got = reconcilePlan(t, r, m)
-	requirePlanCondition(t, got, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonPlanningRequired, metav1.ConditionFalse)
-	got.Spec.State = migrationv1alpha1.MigrationStatePlanning
-	if err := r.Update(context.Background(), got); err != nil {
-		t.Fatal(err)
-	}
-	unblocked := reconcilePlan(t, r, got)
+	unblocked := reconcilePlan(t, r, m)
 	requirePlanCondition(t, unblocked, migrationv1alpha1.ConditionStoragePlanned, migrationv1alpha1.ReasonCompleted, metav1.ConditionTrue)
-	requirePlanCondition(t, unblocked, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonWaitingOnRunningAfterPlanning, metav1.ConditionFalse)
+	requirePlanCondition(t, unblocked, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonStorageExecutionUnsupported, metav1.ConditionFalse)
+	if unblocked.Status.StartTime != nil {
+		t.Fatal("unblocked Running migration crossed the execution guard")
+	}
 }
 
 func TestPlanningAfterStart(t *testing.T) {
@@ -335,62 +377,21 @@ func TestPlanningGenerationFreshness(t *testing.T) {
 	}
 }
 
-func TestRunningRequiresCompletedStoragePlanning(t *testing.T) {
-	for _, tt := range []struct {
-		name                string
-		withoutVolume       bool
-		storageDisabledPlan bool
-		blockedPlanning     bool
-	}{
-		{name: "direct start"},
-		{name: "empty inventory", withoutVolume: true},
-		{name: "planned with storage disabled", storageDisabledPlan: true},
-		{name: "explicit Planning had blockers", blockedPlanning: true},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			r, m := planningFixture(t)
-			ctx := context.Background()
-			if tt.withoutVolume {
-				if err := r.KubeClient.CoreV1().PersistentVolumes().Delete(ctx, "pv", metav1.DeleteOptions{}); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if tt.storageDisabledPlan {
-				util.SetCondition(m, migrationv1alpha1.ConditionStoragePlanned, metav1.ConditionTrue, migrationv1alpha1.ReasonNotConfigured, "Storage migration is not enabled")
-				if err := r.Status().Update(ctx, m); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if tt.blockedPlanning {
-				pvc, err := r.KubeClient.CoreV1().PersistentVolumeClaims("app").Get(ctx, "data", metav1.GetOptions{})
-				if err != nil {
-					t.Fatal(err)
-				}
-				pvc.Annotations = map[string]string{storageplan.TargetFailureDomainAnnotation: "missing"}
-				if _, err := r.KubeClient.CoreV1().PersistentVolumeClaims("app").Update(ctx, pvc, metav1.UpdateOptions{}); err != nil {
-					t.Fatal(err)
-				}
-				m = reconcilePlan(t, r, m)
-				requirePlanCondition(t, m, migrationv1alpha1.ConditionStoragePlanned, migrationv1alpha1.ReasonPlanBlocked, metav1.ConditionFalse)
-			}
-			m.Spec.State = migrationv1alpha1.MigrationStateRunning
-			m.Generation++
-			if err := r.Update(ctx, m); err != nil {
-				t.Fatal(err)
-			}
-			r.KubeClient.(*fakekube.Clientset).ClearActions()
-			got := reconcilePlan(t, r, m)
-			requirePlanCondition(t, got, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonPlanningRequired, metav1.ConditionFalse)
-			if got.Status.StartTime != nil || apimeta.FindStatusCondition(got.Status.Conditions, migrationv1alpha1.ConditionDestinationInitialized) != nil {
-				t.Fatal("Running crossed the execution boundary without completing Planning")
-			}
-			if actions := r.KubeClient.(*fakekube.Clientset).Actions(); len(actions) != 0 {
-				t.Fatalf("Running performed Kubernetes planning work: %v", actions)
-			}
-			if again := reconcilePlan(t, r, m); again.ResourceVersion != got.ResourceVersion {
-				t.Fatal("unchanged PlanningRequired guard caused a status update")
-			}
-		})
+func TestRunningRejectsPlanWithStorageDisabled(t *testing.T) {
+	r, m := planningFixture(t)
+	ctx := context.Background()
+	util.SetCondition(m, migrationv1alpha1.ConditionStoragePlanned, metav1.ConditionTrue, migrationv1alpha1.ReasonNotConfigured, "Storage migration is not enabled")
+	if err := r.Status().Update(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	m.Spec.State = migrationv1alpha1.MigrationStateRunning
+	if err := r.Update(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	got := reconcilePlan(t, r, m)
+	requirePlanCondition(t, got, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonPlanningRequired, metav1.ConditionFalse)
+	if got.Status.StartTime != nil {
+		t.Fatal("Running accepted a storage-disabled plan")
 	}
 }
 
@@ -531,25 +532,34 @@ type fakeStorageController struct {
 	refresh      bool
 }
 
-func (f *fakeStorageController) EnsureStoragePlanned(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration) (ctrl.Result, error) {
+type fakeStorageMigration struct {
+	*fakeStorageController
+	migration *migrationv1alpha1.VmwareCloudFoundationMigration
+}
+
+func (f *fakeStorageController) ForMigration(migration *migrationv1alpha1.VmwareCloudFoundationMigration) storage.MigrationController {
+	return &fakeStorageMigration{fakeStorageController: f, migration: migration}
+}
+
+func (f *fakeStorageMigration) EnsureStoragePlanned(ctx context.Context) (ctrl.Result, error) {
 	f.ensureCalls++
 	if f.ensureFunc != nil {
-		return f.ensureFunc(ctx, m)
+		return f.ensureFunc(ctx, f.migration)
 	}
 	return ctrl.Result{}, nil
 }
 
-func (f *fakeStorageController) DeleteStaleStoragePlans(context.Context, *migrationv1alpha1.VmwareCloudFoundationMigration, *storageplan.Plan) error {
+func (f *fakeStorageMigration) DeleteStaleStoragePlans(context.Context, *storageplan.Plan) error {
 	f.cleanupCalls++
 	return nil
 }
 
-func (f *fakeStorageController) BlockUnsupportedStorageMigration(*migrationv1alpha1.VmwareCloudFoundationMigration) bool {
+func (f *fakeStorageMigration) BlockUnsupportedStorageMigration() bool {
 	f.blockCalls++
 	return f.blockResult
 }
 
-func (f *fakeStorageController) ShouldRefreshPlan(*migrationv1alpha1.VmwareCloudFoundationMigration) bool {
+func (f *fakeStorageMigration) ShouldRefreshPlan() bool {
 	f.refreshCalls++
 	return f.refresh
 }
