@@ -7,6 +7,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -42,10 +43,14 @@ var _ = Describe("Storage planning against the API server", func() {
 			createMigration(m)
 		})
 
-		It("requires an explicit Planning pass when starting directly in Running", func() {
+		It("requires Planning when starting directly in Running", func() {
 			_, err := reconcileAndRefresh(r, m)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(expectStatusCondition(m, migrationv1alpha1.ConditionReady)).To(HaveField("Reason", migrationv1alpha1.ReasonPlanningRequired))
+			Expect(expectStatusCondition(m, migrationv1alpha1.ConditionReady)).To(SatisfyAll(
+				HaveField("Status", metav1.ConditionFalse),
+				HaveField("Reason", migrationv1alpha1.ReasonPlanningRequired),
+			))
+			expectNoStatusCondition(m, migrationv1alpha1.ConditionInfrastructurePrepared)
 			expectNoStatusCondition(m, migrationv1alpha1.ConditionStoragePlanned)
 			Expect(m.Status.StartTime).To(BeNil())
 		})
@@ -81,6 +86,24 @@ var _ = Describe("Storage planning against the API server", func() {
 				plan := getStorageWorkloadMigration(planKey)
 				Expect(plan.Status.Phase).To(Equal(migrationv1alpha1.StorageWorkloadMigrationPhasePlanning))
 				Expect(plan.Status.Volumes).To(HaveLen(1))
+				Expect(plan.Status.Volumes[0].DataMigrationMethod).To(Equal(migrationv1alpha1.StorageDataMigrationMethodRsync))
+				Expect(plan.Status.Volumes[0].Target).NotTo(BeNil())
+				Expect(plan.Status.Volumes[0].Target.StorageClass).To(HaveField("Name", "thin-csi"))
+
+			})
+
+			It("requires successful storage planning before entering Running", func() {
+				setPVCTargetFailureDomain(r, "missing")
+				_, err := reconcileAndRefresh(r, m)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(expectStatusCondition(m, migrationv1alpha1.ConditionStoragePlanned)).To(HaveField("Status", metav1.ConditionFalse))
+
+				m.Spec.State = migrationv1alpha1.MigrationStateRunning
+				Expect(k8sClient.Update(ctx, m)).To(Succeed())
+				_, err = reconcileAndRefresh(r, m)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(expectStatusCondition(m, migrationv1alpha1.ConditionReady)).To(HaveField("Reason", migrationv1alpha1.ReasonPlanningRequired))
+				Expect(m.Status.StartTime).To(BeNil())
 			})
 
 			Context("after a successful planning pass", func() {
@@ -143,6 +166,45 @@ var _ = Describe("Storage planning against the API server", func() {
 						Expect(expectStatusCondition(m, migrationv1alpha1.ConditionStoragePlanned)).To(SatisfyAll(
 							HaveField("Status", metav1.ConditionFalse),
 							HaveField("ObservedGeneration", m.Generation),
+						))
+						Expect(m.Status.StartTime).To(BeNil())
+					})
+
+					It("leaves unchanged SWMs untouched and stops before execution", func() {
+						markInfrastructurePrepared(m)
+						planVersion := getStorageWorkloadMigration(planKey).ResourceVersion
+
+						_, err := reconcileAndRefresh(r, m)
+						Expect(err).NotTo(HaveOccurred())
+						Expect(expectStatusCondition(m, migrationv1alpha1.ConditionStoragePlanned)).To(HaveField("Reason", migrationv1alpha1.ReasonCompleted))
+						Expect(expectStatusCondition(m, migrationv1alpha1.ConditionReady)).To(HaveField("Reason", migrationv1alpha1.ReasonStorageExecutionUnsupported))
+						Expect(m.Status.StartTime).To(BeNil())
+						Expect(getStorageWorkloadMigration(planKey).ResourceVersion).To(Equal(planVersion))
+					})
+
+					It("updates the existing SWM when a source PVC is replaced", func() {
+						markInfrastructurePrepared(m)
+						pvcs := r.KubeClient.CoreV1().PersistentVolumeClaims(planningFixtureNamespace)
+						pvs := r.KubeClient.CoreV1().PersistentVolumes()
+						setClaimUID := func(uid string) {
+							pvc, err := pvcs.Get(ctx, planningFixturePVCName, metav1.GetOptions{})
+							Expect(err).NotTo(HaveOccurred())
+							pv, err := pvs.Get(ctx, planningFixturePVName, metav1.GetOptions{})
+							Expect(err).NotTo(HaveOccurred())
+							pvc.UID = types.UID(uid)
+							pv.Spec.ClaimRef.UID = types.UID(uid)
+							_, err = pvcs.Update(ctx, pvc, metav1.UpdateOptions{})
+							Expect(err).NotTo(HaveOccurred())
+							_, err = pvs.Update(ctx, pv, metav1.UpdateOptions{})
+							Expect(err).NotTo(HaveOccurred())
+						}
+						setClaimUID("replacement-pvc-uid")
+
+						_, err := reconcileAndRefresh(r, m)
+						Expect(err).NotTo(HaveOccurred())
+						Expect(expectStatusCondition(m, migrationv1alpha1.ConditionReady)).To(HaveField("Reason", migrationv1alpha1.ReasonStorageExecutionUnsupported))
+						Expect(getStorageWorkloadMigration(planKey).Status.Volumes).To(ConsistOf(
+							HaveField("SourcePVC.UID", types.UID("replacement-pvc-uid")),
 						))
 						Expect(m.Status.StartTime).To(BeNil())
 					})

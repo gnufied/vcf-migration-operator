@@ -9,6 +9,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -32,7 +33,8 @@ func addPlannedVolume(t *testing.T, r *VmwareCloudFoundationMigrationReconciler,
 			PersistentVolumeSource: corev1.PersistentVolumeSource{
 				CSI: &corev1.CSIPersistentVolumeSource{Driver: vsphereCSIDriverName, VolumeHandle: namespace + "-disk"},
 			},
-			ClaimRef: &corev1.ObjectReference{Namespace: namespace, Name: "data", UID: types.UID("pvc-uid-" + namespace)},
+			ClaimRef: &corev1.ObjectReference{Namespace: namespace, Name: namespace + "-data", UID: types.UID("pvc-uid-" + namespace)},
+			Capacity: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
 		},
 		Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeBound},
 	}
@@ -40,7 +42,7 @@ func addPlannedVolume(t *testing.T, r *VmwareCloudFoundationMigrationReconciler,
 		t.Fatalf("creating PV fixture: %v", err)
 	}
 	pvc := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: namespace, UID: pv.Spec.ClaimRef.UID},
+		ObjectMeta: metav1.ObjectMeta{Name: pv.Spec.ClaimRef.Name, Namespace: namespace, UID: pv.Spec.ClaimRef.UID},
 		Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: pv.Name, StorageClassName: ptr.To("thin-csi")},
 	}
 	if _, err := r.KubeClient.CoreV1().PersistentVolumeClaims(namespace).Create(ctx, pvc, metav1.CreateOptions{}); err != nil {
@@ -118,7 +120,7 @@ func TestStoragePlansReleasedWhenStorageDisabled(t *testing.T) {
 	}
 	m.Spec.MigrateStorage = false
 	m.Spec.Storage = nil
-	if _, err := r.StorageController.EnsureStoragePlanned(context.Background(), m); err != nil {
+	if _, err := r.StorageController.ForMigration(m).EnsureStoragePlanned(context.Background()); err != nil {
 		t.Fatalf("EnsureStoragePlanned: %v", err)
 	}
 	requirePlanCondition(t, m, migrationv1alpha1.ConditionStoragePlanned, migrationv1alpha1.ReasonNotConfigured, metav1.ConditionTrue)
