@@ -73,7 +73,11 @@ It should be noted that - this enhancement on purpose omits some implementation 
 
 Without being too verbose following is plan details about how CNS migration of volumes between vCenters will work using VMO:
 
-1. When VMO has storage migration enabled via `VmwareCloudFoundationMigration.spec.migrateStorage` opt-in, user *must* start the migration by setting `VmwareCloudFoundationMigration.spec.state` to `Planning` . Setting it directly to `Running` will result in condition `PlanningRequired` on VCFM (short for `VmwareCloudFoundationMigration` ) object.  See section [Why VCFM must start in Planning phase](#why-vcfm-must-start-in-planning-phase-for-storage-migration).
+1. With `VmwareCloudFoundationMigration.spec.migrateStorage` enabled, set
+   `spec.state: Planning` and wait for `StoragePlanned=True` with reason
+   `Completed` before setting `Running`. Skipping this step reports
+   `Ready=False` with reason `PlanningRequired`. Once admitted to `Running`,
+   the operator continues to discover and validate live storage.
 
 2. At this stage customer is expected to specify `failureDomainMappings`, `storageClassMapping` if required in VCFM object. See API changes below for more information. This is required so as we can accurately map source and target vcenter deployment targets.
 
@@ -86,12 +90,27 @@ Without being too verbose following is plan details about how CNS migration of v
    `migration.openshift.io/site: <migration-uid>-source`, and each target Node
    and MachineSet with `migration.openshift.io/site: <migration-uid>-target`.
 
-5. After the customer sets the migration to `Running`, VMO waits for ready, schedulable target capacity, prepares target volumes, and performs optional precopy. Each namespace then reaches `AwaitingQuiesce` and this state is recorded in that namespaces' `StorageWorkloadMigration` object. 
+4. During `Running`, new namespaces and PVCs create or update the affected SWMs.
+   A blocked SWM pauses that namespace and prevents draining or deleting source
+   workers until the blocker is resolved. Other namespaces can continue.
+
+4. If new workers are added while storage pre-copy is in-progress, if any pod is evicted from existing older workers, the evicted pod might get scheduled to new worker, but the pod will fail to start because the volume will not be available in that vCenter (we could taint the node, taining the node however could make certain Operators stuck in `Progressing=True` phase).
+	-  Taint
+	-  Bring all storage workloads down at the very beginning of the migration process.
+	   -  Then we don't need PreCopy
+	- Add scheduling gate to prevent pods that use storage from coming.
+
+5. After the customer sets the migration to `Running`, VMO waits for ready,
+   schedulable target capacity, revalidates each namespace before precopy,
+   prepares target volumes, and performs optional precopy. Each namespace
+   records its `AwaitingQuiesce` state on its SWM.
 
 6. The customer stops all consumers, suspends mechanisms that could recreate writers, and sets `spec.actions.finalCopyApproved: true` in `StorageWorkloadMigration` object. VMO independently verifies quiescence and attachments before the authoritative final copy.
 
-7. VMO copies every inventoried, supported vSphere-backed PVC in the namespace, releases transfer
-   Pods and attachments, and rebinds the original PVC names to target PVs. At this point all the
+7. VMO copies every inventoried, supported vSphere-backed PVC in the namespace,
+   checks that namespace again after final copy, releases transfer Pods and
+   attachments, and rebinds the original PVC names to target PVs. It verifies
+   the namespace and its target bindings again after cutover. At this point all the
    data from source vCenter should have been copied to target vCenter. VMO **does not**
    automatically resume customer workloads, because we do not *know* if scheduling constraints of
    existing workloads/operators match the new vCenter's failure-domain. That is why - VMO simply
@@ -130,7 +149,7 @@ Without being too verbose following is plan details about how CNS migration of v
 
 We execute these steps for every namespace that has pods/pvcs that are using vSphere CSI volumes.
 
-#### Why VCFM must start in `Planning` phase for storage migration
+#### Why use `Planning` before storage migration
 
 The reason for doing this is - we want users to be accurately aware of what they are getting into. We do not want to do a lot of upfront work only to find migration is blocked for one or more reasons. We want to assess this even before new workers are created and 2nd vCenter is configured. 
 

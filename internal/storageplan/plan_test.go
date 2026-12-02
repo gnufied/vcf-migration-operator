@@ -11,6 +11,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -66,6 +67,9 @@ func validInput() Input {
 						Name:      "data",
 						UID:       "pvc-uid",
 					},
+					Capacity: corev1.ResourceList{
+						corev1.ResourceStorage: resource.MustParse("1Gi"),
+					},
 				},
 				Status: corev1.PersistentVolumeStatus{
 					Phase: corev1.VolumeBound,
@@ -89,7 +93,10 @@ func validInput() Input {
 			{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "class",
+					UID:  "class-uid",
 				},
+				Provisioner:       Driver,
+				ReclaimPolicy:     ptr.To(corev1.PersistentVolumeReclaimRetain),
 				VolumeBindingMode: ptr.To(storagev1.VolumeBindingWaitForFirstConsumer),
 				Parameters: map[string]string{
 					"storagepolicyname": "policy",
@@ -106,18 +113,48 @@ func TestVolumeBlockers(t *testing.T) {
 	}{
 		{"valid", "", func(in *Input) {}},
 		{"raw block", "RawBlockUnsupported", func(in *Input) { in.PVs[0].Spec.VolumeMode = ptr.To(corev1.PersistentVolumeBlock) }},
-		{"in tree", "", func(in *Input) {
+		{"in tree", "InTreeVolumeUnsupported", func(in *Input) {
 			in.PVs[0].Spec.CSI = nil
 			in.PVs[0].Spec.VsphereVolume = &corev1.VsphereVirtualDiskVolumeSource{VolumePath: "disk"}
 		}},
-		{"migrated", "", func(in *Input) { in.PVs[0].Annotations = map[string]string{"pv.kubernetes.io/migrated-to": Driver} }},
-		{"file", "", func(in *Input) { in.PVs[0].Spec.CSI.VolumeHandle = "file:disk" }},
+		{"migrated", "InTreeVolumeUnsupported", func(in *Input) { in.PVs[0].Annotations = map[string]string{"pv.kubernetes.io/migrated-to": Driver} }},
+		{"file handle", "FileVolumeUnsupported", func(in *Input) { in.PVs[0].Spec.CSI.VolumeHandle = "file:disk" }},
+		{"read write many", "FileVolumeUnsupported", func(in *Input) {
+			in.PVCs[0].Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}
+		}},
+		{"read only many", "FileVolumeUnsupported", func(in *Input) {
+			in.PVs[0].Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany}
+		}},
+		{"read write once pod", "", func(in *Input) {
+			in.PVCs[0].Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOncePod}
+		}},
+		{"ephemeral", "EphemeralVolumeUnsupported", func(in *Input) {
+			in.PVCs[0].OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: "pod", UID: "pod-uid", Controller: ptr.To(true)}}
+		}},
 		{"static", "StaticVolumeUnsupported", func(in *Input) { in.PVCs[0].Spec.StorageClassName = nil }},
 		{"missing class", "StaticVolumeUnsupported", func(in *Input) { in.StorageClasses = nil }},
 		{"immediate", "ImmediateBindingUnsupported", func(in *Input) { in.StorageClasses[0].VolumeBindingMode = nil }},
-		{"datastore", "StorageClassPinnedToSource", func(in *Input) { in.StorageClasses[0].Parameters["DatastoreURL"] = "source" }},
+		{"in-tree provisioner", "TargetProvisionerUnsupported", func(in *Input) { in.StorageClasses[0].Provisioner = "kubernetes.io/vsphere-volume" }},
 		{"topology", "StorageClassPinnedToSource", func(in *Input) { in.StorageClasses[0].AllowedTopologies = []corev1.TopologySelectorTerm{{}} }},
+		{"source topology", "StorageClassPinnedToSource", func(in *Input) {
+			in.StorageClasses[0].AllowedTopologies = topologyTerms("old-region", "old-zone")
+		}},
+		{"target topology", "", func(in *Input) {
+			in.StorageClasses[0].AllowedTopologies = topologyTerms("new-region", "new-zone")
+		}},
+		{"default reclaim policy", "ReclaimPolicyNotRetain", func(in *Input) { in.StorageClasses[0].ReclaimPolicy = nil }},
+		{"delete reclaim policy", "ReclaimPolicyNotRetain", func(in *Input) {
+			in.StorageClasses[0].ReclaimPolicy = ptr.To(corev1.PersistentVolumeReclaimDelete)
+		}},
 		{"missing policy", "StoragePolicyMissing", func(in *Input) { in.StorageClasses[0].Parameters = nil }},
+		{"unknown size", "VolumeSizeUnknown", func(in *Input) { in.PVs[0].Spec.Capacity = nil }},
+		{"request only", "", func(in *Input) {
+			in.PVs[0].Spec.Capacity = nil
+			in.PVCs[0].Spec.Resources.Requests = corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}
+		}},
+		{"unsupported strategy", "DataMigrationStrategyUnsupported", func(in *Input) {
+			in.Migration.Spec.Storage.DataMigrationStrategy = migrationv1alpha1.VolumeDataMigrationStrategyCnsNative
+		}},
 		{"unresolved", "TargetFailureDomainUnresolved", func(in *Input) {
 			in.Migration.Spec.FailureDomains = append(in.Migration.Spec.FailureDomains, configv1.VSpherePlatformFailureDomainSpec{Name: "other"})
 		}},
@@ -421,18 +458,118 @@ func TestStorageClassMappingExistingTarget(t *testing.T) {
 	}
 }
 
-func TestEphemeralVolumesAreNotPlanned(t *testing.T) {
+func TestEphemeralVolumesAreBlocked(t *testing.T) {
 	in := validInput()
 	in.PVCs[0].OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: "pod", UID: "pod-uid", Controller: ptr.To(true)}}
-	plan := Build(in)
-	if len(plan.NamespaceMigrationPlanInstances) != 0 || len(plan.Blockers) != 0 {
-		t.Fatalf("Build: planned a generic ephemeral volume: %+v", plan)
+	nsPlan := Build(in).NamespaceMigrationPlanInstances["app"]
+	if nsPlan == nil || len(nsPlan.Volumes) != 1 || !hasBlocker(nsPlan.Volumes[0], "EphemeralVolumeUnsupported") {
+		t.Fatalf("Build: generic ephemeral volume is not visibly blocked: %+v", nsPlan)
 	}
 	// A non-controller Pod reference does not make the claim ephemeral.
 	in.PVCs[0].OwnerReferences[0].Controller = nil
-	if plan := Build(in); plan.NamespaceMigrationPlanInstances["app"] == nil {
-		t.Fatalf("Build: skipped a durable volume with an incidental Pod owner: %+v", plan)
+	nsPlan = Build(in).NamespaceMigrationPlanInstances["app"]
+	if nsPlan == nil || len(nsPlan.Volumes[0].Blockers) != 0 {
+		t.Fatalf("Build: blocked a durable volume with an incidental Pod owner: %+v", nsPlan)
 	}
+}
+
+func TestEffectiveTargetStorageClass(t *testing.T) {
+	restricted := map[string]func(*storagev1.StorageClass){
+		"immediate binding": func(sc *storagev1.StorageClass) { sc.VolumeBindingMode = nil },
+		"datastore pinned":  func(sc *storagev1.StorageClass) { sc.AllowedTopologies = topologyTerms("old-region", "old-zone") },
+		"in-tree":           func(sc *storagev1.StorageClass) { sc.Provisioner = "kubernetes.io/vsphere-volume" },
+		"delete reclaim":    func(sc *storagev1.StorageClass) { sc.ReclaimPolicy = nil },
+		"missing policy":    func(sc *storagev1.StorageClass) { sc.Parameters = nil },
+	}
+	for name, restrict := range restricted {
+		t.Run(name, func(t *testing.T) {
+			in := validInput()
+			restrict(&in.StorageClasses[0])
+			if v := Build(in).NamespaceMigrationPlanInstances["app"].Volumes[0]; len(v.Blockers) == 0 {
+				t.Fatalf("Build: restricted unmapped source class was not blocked: %+v", v)
+			}
+
+			target := *validInput().StorageClasses[0].DeepCopy()
+			target.Name, target.UID = "target-class", "target-uid"
+			target.Parameters["storagepolicyname"] = "target-policy"
+			in.StorageClasses = append(in.StorageClasses, target)
+			in.Migration.Spec.Storage.StorageClassMapping = []migrationv1alpha1.StorageClassMapping{{Source: "class", Target: "target-class"}}
+			v := Build(in).NamespaceMigrationPlanInstances["app"].Volumes[0]
+			if len(v.Blockers) != 0 {
+				t.Fatalf("Build: suitable mapping did not allow the restricted source class: %+v", v.Blockers)
+			}
+			want := migrationv1alpha1.MigrationObjectReference{Name: "target-class", UID: "target-uid"}
+			if *v.Target.StorageClass != want || v.Target.StoragePolicyName != "target-policy" {
+				t.Fatalf("Build: target = %+v, want the mapped class and its policy", v.Target)
+			}
+
+			// An unsuitable mapped target blocks the volume as well.
+			restrict(&in.StorageClasses[1])
+			if v := Build(in).NamespaceMigrationPlanInstances["app"].Volumes[0]; len(v.Blockers) == 0 {
+				t.Fatalf("Build: restricted mapped target class was not blocked: %+v", v)
+			}
+		})
+	}
+
+	in := validInput()
+	in.Migration.Spec.Storage.StorageClassMapping = []migrationv1alpha1.StorageClassMapping{{Source: "class", Target: "missing"}}
+	if v := Build(in).NamespaceMigrationPlanInstances["app"].Volumes[0]; !hasBlocker(v, "TargetStorageClassMissing") || v.Target.StorageClass != nil {
+		t.Fatalf("Build: missing mapped target class: %+v", v)
+	}
+}
+
+func TestResolvedTargetInputs(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		storage  *migrationv1alpha1.StorageMigrationSpec
+		capacity string
+		request  string
+		want     string
+	}{
+		{name: "default Auto strategy", capacity: "1Gi", want: "1Gi"},
+		{name: "explicit Auto strategy", storage: &migrationv1alpha1.StorageMigrationSpec{DataMigrationStrategy: migrationv1alpha1.VolumeDataMigrationStrategyAuto}, capacity: "2Gi", request: "1Gi", want: "2Gi"},
+		{name: "explicit Rsync strategy", storage: &migrationv1alpha1.StorageMigrationSpec{DataMigrationStrategy: migrationv1alpha1.VolumeDataMigrationStrategyRsync}, capacity: "1Gi", request: "3Gi", want: "3Gi"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			in := validInput()
+			in.Migration.Spec.Storage = tt.storage
+			in.Migration.Spec.FailureDomains[0].Server = "target.example.com"
+			in.Migration.Spec.FailureDomains[0].Topology.Datastore = "/dc/datastore/ds"
+			in.PVs[0].Spec.Capacity[corev1.ResourceStorage] = resource.MustParse(tt.capacity)
+			if tt.request != "" {
+				in.PVCs[0].Spec.Resources.Requests = corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(tt.request)}
+			}
+			v := Build(in).NamespaceMigrationPlanInstances["app"].Volumes[0]
+			if len(v.Blockers) != 0 || v.DataMigrationMethod != migrationv1alpha1.StorageDataMigrationMethodRsync {
+				t.Fatalf("Build: volume = %+v, want unblocked with the Rsync mover", v)
+			}
+			if v.Target.Server != "target.example.com" || v.Target.Datastore != "/dc/datastore/ds" || v.Target.Capacity.Cmp(resource.MustParse(tt.want)) != 0 {
+				t.Fatalf("Build: target = %+v, want target.example.com /dc/datastore/ds %s", v.Target, tt.want)
+			}
+		})
+	}
+
+	in := validInput()
+	in.PVs[0].Spec.VolumeMode = ptr.To(corev1.PersistentVolumeBlock)
+	if v := Build(in).NamespaceMigrationPlanInstances["app"].Volumes[0]; !hasBlocker(v, "RawBlockUnsupported") {
+		t.Fatalf("Build: Rsync accepted a raw block volume: %+v", v)
+	}
+}
+
+func topologyTerms(region, zone string) []corev1.TopologySelectorTerm {
+	return []corev1.TopologySelectorTerm{{MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{
+		{Key: "topology.csi.vmware.com/openshift-region", Values: []string{region}},
+		{Key: "topology.csi.vmware.com/openshift-zone", Values: []string{zone}},
+	}}}
+}
+
+func hasBlocker(v migrationv1alpha1.StorageWorkloadMigrationVolume, reason string) bool {
+	for _, b := range v.Blockers {
+		if b.Reason == reason {
+			return true
+		}
+	}
+	return false
 }
 
 func TestConsumersStopAtDeletedOwner(t *testing.T) {

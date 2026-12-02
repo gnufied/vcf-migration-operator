@@ -16,6 +16,7 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -93,6 +94,53 @@ type StorageWorkloadMigrationBlocker struct {
 	Message string `json:"message"`
 }
 
+// StorageDataMigrationMethod identifies the concrete mover that copies a volume.
+// +kubebuilder:validation:Enum=Rsync
+type StorageDataMigrationMethod string
+
+const (
+	// StorageDataMigrationMethodRsync copies filesystem data with rsync.
+	StorageDataMigrationMethodRsync StorageDataMigrationMethod = "Rsync"
+)
+
+// StorageWorkloadMigrationVolumeTarget records the resolved inputs for
+// provisioning a target volume.
+type StorageWorkloadMigrationVolumeTarget struct {
+	// Server is the vCenter of the target failure domain. It is omitted while
+	// the target failure domain is unresolved.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=255
+	Server string `json:"server,omitempty"`
+
+	// Datastore is the datastore of the target failure domain. It is omitted
+	// while the target failure domain is unresolved.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=2048
+	Datastore string `json:"datastore,omitempty"`
+
+	// StorageClass identifies the effective target StorageClass: the
+	// spec.storage.storageClassMapping target for the source PVC's class, or
+	// the source class when it is not mapped. It is omitted when that class
+	// does not exist.
+	// +optional
+	StorageClass *MigrationObjectReference `json:"storageClass,omitempty"`
+
+	// StoragePolicyName is the storagepolicyname parameter of the effective
+	// target StorageClass. It is omitted when the class names no policy.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=1024
+	StoragePolicyName string `json:"storagePolicyName,omitempty"`
+
+	// Capacity is the planned target size: the larger of the source PV
+	// capacity and the source PVC storage request. It is omitted when neither
+	// is set.
+	// +optional
+	Capacity *resource.Quantity `json:"capacity,omitempty"`
+}
+
 // StorageWorkloadMigrationVolume records a source volume and its planned destination.
 type StorageWorkloadMigrationVolume struct {
 	// SourcePVC identifies the source PVC in this workload namespace.
@@ -108,6 +156,18 @@ type StorageWorkloadMigrationVolume struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=256
 	TargetFailureDomain string `json:"targetFailureDomain,omitempty"`
+
+	// Target records the resolved inputs for provisioning the target volume.
+	// Inputs that cannot be resolved are omitted and the volume is blocked.
+	// +optional
+	Target *StorageWorkloadMigrationVolumeTarget `json:"target,omitempty"`
+
+	// DataMigrationMethod is the concrete mover resolved from the migration's
+	// spec.storage.dataMigrationStrategy. Both Auto and Rsync currently resolve
+	// to Rsync. It is omitted when no supported mover resolves, and the volume
+	// is blocked.
+	// +optional
+	DataMigrationMethod StorageDataMigrationMethod `json:"dataMigrationMethod,omitempty"`
 
 	// Blockers lists reasons this volume cannot be migrated.
 	// +optional

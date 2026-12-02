@@ -17,9 +17,7 @@ behavior they verify. For example:
 
 ### State transitions (§1)
 
-- [ ] Require successful `Planning` before a storage-enabled start.
-- [ ] Test that starting directly in `Running` reports `PlanningRequired`
-  and leaves `startTime` unset.
+- [ ] Test that `Running` picks up new namespaces and PVCs.
 ```
 
 Use `[x]` for outcomes verified in code or tests and `[ ]` for remaining work.

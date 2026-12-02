@@ -14,18 +14,22 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	fakekube "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	migrationv1alpha1 "github.com/openshift/vcf-migration-operator/api/v1alpha1"
 	"github.com/openshift/vcf-migration-operator/internal/storageplan"
+	"github.com/openshift/vcf-migration-operator/internal/vsphere"
 )
 
 func storageFixture(t *testing.T) (*StorageController, *migrationv1alpha1.VmwareCloudFoundationMigration) {
@@ -71,6 +75,7 @@ func storageFixture(t *testing.T) (*StorageController, *migrationv1alpha1.Vmware
 		WithScheme(scheme).
 		WithObjects(m).
 		WithStatusSubresource(m, &migrationv1alpha1.StorageWorkloadMigration{}).
+		WithInterceptorFuncs(assignUIDOnCreate()).
 		Build()
 	kubeClient := fakekube.NewClientset(
 		&corev1.PersistentVolume{
@@ -87,6 +92,7 @@ func storageFixture(t *testing.T) (*StorageController, *migrationv1alpha1.Vmware
 					Name:      "data",
 					UID:       "pvc-uid",
 				},
+				Capacity: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
 			},
 			Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeBound},
 		},
@@ -95,7 +101,9 @@ func storageFixture(t *testing.T) (*StorageController, *migrationv1alpha1.Vmware
 			Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pv", StorageClassName: ptr.To("thin-csi")},
 		},
 		&storagev1.StorageClass{
-			ObjectMeta:        metav1.ObjectMeta{Name: "thin-csi"},
+			ObjectMeta:        metav1.ObjectMeta{Name: "thin-csi", UID: "thin-csi-uid"},
+			Provisioner:       storageplan.Driver,
+			ReclaimPolicy:     ptr.To(corev1.PersistentVolumeReclaimRetain),
 			VolumeBindingMode: ptr.To(storagev1.VolumeBindingWaitForFirstConsumer),
 			Parameters:        map[string]string{"storagepolicyname": "openshift-storage-policy-infra"},
 		},
@@ -121,7 +129,47 @@ func storageFixture(t *testing.T) (*StorageController, *migrationv1alpha1.Vmware
 			"spec":       map[string]interface{}{"managementState": "Managed"},
 		},
 	})
-	return NewStorageController(c, nil, kubeClient, configClient, dynClient, events.NewFakeRecorder(100)), m
+	s := NewStorageController(c, nil, kubeClient, configClient, dynClient, events.NewFakeRecorder(100))
+	s.TargetReader = &fakeTargetReader{freeSpace: 1 << 50}
+	s.migration = m
+	return s, m
+}
+
+// assignUIDOnCreate assigns UIDs on create, as the API server does.
+func assignUIDOnCreate() interceptor.Funcs {
+	return interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if obj.GetUID() == "" {
+				obj.SetUID(uuid.NewUUID())
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	}
+}
+
+// fakeTargetReader serves target datastores without a vCenter.
+type fakeTargetReader struct {
+	// freeSpace is reported for datastores not listed in datastores.
+	freeSpace int64
+	// datastores overrides the reported datastore by failure domain name.
+	datastores map[string]vsphere.DatastoreInfo
+	// incompatible lists policies that are missing or incompatible.
+	incompatible map[string]bool
+	err          error
+}
+
+func (f *fakeTargetReader) GetDatastore(_ context.Context, fd *configv1.VSpherePlatformFailureDomainSpec) (vsphere.DatastoreInfo, error) {
+	if f.err != nil {
+		return vsphere.DatastoreInfo{}, f.err
+	}
+	if info, ok := f.datastores[fd.Name]; ok {
+		return info, nil
+	}
+	return vsphere.DatastoreInfo{VCenter: fd.Server, ID: fd.Topology.Datastore, URL: "ds:///" + fd.Topology.Datastore + "/", FreeSpace: f.freeSpace}, nil
+}
+
+func (f *fakeTargetReader) IsPolicyCompatible(_ context.Context, _ *configv1.VSpherePlatformFailureDomainSpec, policy string) (bool, error) {
+	return !f.incompatible[policy], f.err
 }
 
 func TestCheckStorageManagement(t *testing.T) {
@@ -146,9 +194,30 @@ func TestCheckStorageManagement(t *testing.T) {
 	}
 }
 
+func TestForMigrationKeepsReconcileStateSeparate(t *testing.T) {
+	s := &StorageController{}
+	enabled := &migrationv1alpha1.VmwareCloudFoundationMigration{}
+	enabled.Spec.MigrateStorage = true
+	disabled := &migrationv1alpha1.VmwareCloudFoundationMigration{}
+
+	enabledController := s.ForMigration(enabled)
+	disabledController := s.ForMigration(disabled)
+
+	if !enabledController.BlockUnsupportedStorageMigration() {
+		t.Fatal("expected storage execution to be blocked for the enabled migration")
+	}
+	condition := apimeta.FindStatusCondition(enabled.Status.Conditions, migrationv1alpha1.ConditionReady)
+	if condition == nil || condition.Reason != migrationv1alpha1.ReasonStorageExecutionUnsupported {
+		t.Fatalf("enabled migration Ready condition = %+v, want storage execution unsupported", condition)
+	}
+	if disabledController.BlockUnsupportedStorageMigration() || len(disabled.Status.Conditions) != 0 {
+		t.Fatalf("disabled migration was blocked or updated: %+v", disabled.Status.Conditions)
+	}
+}
+
 func TestStaleStoragePlans(t *testing.T) {
 	s, m := storageFixture(t)
-	if _, err := s.EnsureStoragePlanned(context.Background(), m); err != nil {
+	if _, err := s.EnsureStoragePlanned(context.Background()); err != nil {
 		t.Fatalf("EnsureStoragePlanned: %v", err)
 	}
 	swm := &migrationv1alpha1.StorageWorkloadMigration{}
@@ -161,7 +230,7 @@ func TestStaleStoragePlans(t *testing.T) {
 	if err := s.Client.Status().Update(context.Background(), swm); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.DeleteStaleStoragePlans(context.Background(), m, &storageplan.Plan{}); err != nil {
+	if err := s.DeleteStaleStoragePlans(context.Background(), &storageplan.Plan{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Client.Get(context.Background(), key, swm); err != nil {
@@ -171,7 +240,7 @@ func TestStaleStoragePlans(t *testing.T) {
 	if err := s.Client.Status().Update(context.Background(), swm); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.DeleteStaleStoragePlans(context.Background(), m, &storageplan.Plan{}); err != nil {
+	if err := s.DeleteStaleStoragePlans(context.Background(), &storageplan.Plan{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Client.Get(context.Background(), key, swm); err == nil {
@@ -278,6 +347,7 @@ func TestPVCMetadataChanged(t *testing.T) {
 func TestCustomerStoragePolicyPlanning(t *testing.T) {
 	simulator.Test(func(ctx context.Context, c *vim25.Client) {
 		s, m := storageFixture(t)
+		s.TargetReader = nil
 		finder := find.NewFinder(c, true)
 		dc, err := finder.DefaultDatacenter(ctx)
 		if err != nil {
@@ -315,7 +385,7 @@ func TestCustomerStoragePolicyPlanning(t *testing.T) {
 			if _, err := s.KubeClient.StorageV1().StorageClasses().Update(ctx, sc, metav1.UpdateOptions{}); err != nil {
 				t.Fatal(err)
 			}
-			_, err := s.EnsureStoragePlanned(ctx, m)
+			_, err := s.EnsureStoragePlanned(ctx)
 			if err != nil {
 				t.Fatalf("EnsureStoragePlanned: %v", err)
 			}

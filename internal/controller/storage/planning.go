@@ -4,13 +4,11 @@ import (
 	"context"
 	"fmt"
 	"reflect"
-	"sort"
 	"strings"
 	"time"
 
-	configv1 "github.com/openshift/api/config/v1"
 	corev1 "k8s.io/api/core/v1"
-	storagev1 "k8s.io/api/storage/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -30,7 +28,6 @@ import (
 	"github.com/openshift/vcf-migration-operator/internal/execution"
 	"github.com/openshift/vcf-migration-operator/internal/storageplan"
 	"github.com/openshift/vcf-migration-operator/internal/util"
-	"github.com/openshift/vcf-migration-operator/internal/vsphere"
 )
 
 const (
@@ -70,7 +67,8 @@ type credentials struct {
 
 // BlockUnsupportedStorageMigration keeps the guard at the execution boundary
 // until the complete storage workflow is implemented, preserving valid plans.
-func (s *StorageController) BlockUnsupportedStorageMigration(migration *migrationv1alpha1.VmwareCloudFoundationMigration) bool {
+func (s *StorageController) BlockUnsupportedStorageMigration() bool {
+	migration := s.migration
 	if !migration.Spec.MigrateStorage {
 		return false
 	}
@@ -155,14 +153,18 @@ func (s *StorageController) mapPVCToStoragePlanning(ctx context.Context, _ clien
 		// Enqueue on read errors; Reconcile reports the failure.
 		return request
 	}
-	if !s.ShouldRefreshPlan(migration) {
+	if !shouldRefreshPlan(migration) {
 		return nil
 	}
 	return request
 }
 
 // ShouldRefreshPlan reports whether PVC changes can affect the storage plan.
-func (s *StorageController) ShouldRefreshPlan(m *migrationv1alpha1.VmwareCloudFoundationMigration) bool {
+func (s *StorageController) ShouldRefreshPlan() bool {
+	return shouldRefreshPlan(s.migration)
+}
+
+func shouldRefreshPlan(m *migrationv1alpha1.VmwareCloudFoundationMigration) bool {
 	if !m.Spec.MigrateStorage {
 		return false
 	}
@@ -209,75 +211,83 @@ type storagePlanSummary struct {
 }
 
 // EnsureStoragePlanned computes and persists per-namespace storage migration plans
-// and updates ConditionStoragePlanned on m.
-func (s *StorageController) EnsureStoragePlanned(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration) (ctrl.Result, error) {
+// and updates ConditionStoragePlanned on the migration.
+func (s *StorageController) EnsureStoragePlanned(ctx context.Context) (ctrl.Result, error) {
+	migration := s.migration
 	var previous *metav1.Condition
-	if condition := apimeta.FindStatusCondition(m.Status.Conditions, migrationv1alpha1.ConditionStoragePlanned); condition != nil {
+	if condition := apimeta.FindStatusCondition(migration.Status.Conditions, migrationv1alpha1.ConditionStoragePlanned); condition != nil {
 		previous = condition.DeepCopy()
 	}
 
-	defer s.recordStoragePlannedEvent(m, previous)
+	defer s.recordStoragePlannedEvent(previous)
 
-	if !m.Spec.MigrateStorage {
+	if !migration.Spec.MigrateStorage {
 		// Plans written while storage migration was enabled no longer apply.
-		if err := s.DeleteStaleStoragePlans(ctx, m, nil /* plan */); err != nil {
+		if err := s.DeleteStaleStoragePlans(ctx, nil /* plan */); err != nil {
 			return ctrl.Result{}, err
 		}
-		util.SetCondition(m, migrationv1alpha1.ConditionStoragePlanned, metav1.ConditionTrue, migrationv1alpha1.ReasonNotConfigured, "Storage migration is not enabled")
-		s.clearStoragePlanBlocked(m)
+		util.SetCondition(migration, migrationv1alpha1.ConditionStoragePlanned, metav1.ConditionTrue, migrationv1alpha1.ReasonNotConfigured, "Storage migration is not enabled")
+		s.clearStoragePlanBlocked()
 		return ctrl.Result{}, nil
 	}
 
-	in, err := s.collectStorageInventory(ctx, m)
+	in, err := s.collectStorageInventory(ctx)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 
 	plan := storageplan.Build(in)
-	if err := s.checkPlanPolicies(ctx, m, in.Infrastructure, plan, in.StorageClasses, in.PVCs); err != nil {
+	if err := s.checkTargetDatastores(ctx, in, plan); err != nil {
 		return ctrl.Result{}, err
 	}
 
-	summary, err := s.writeNamespacePlans(ctx, m, plan, in.Pods)
+	summary, err := s.writeNamespacePlans(ctx, plan, in.Pods)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if err := s.DeleteStaleStoragePlans(ctx, m, plan); err != nil {
+	if err := s.DeleteStaleStoragePlans(ctx, plan); err != nil {
 		return ctrl.Result{}, err
 	}
 
 	if summary.blockedVolumes > 0 || len(plan.Blockers) > 0 {
-		message := storagePlanBlockedMessage(summary, plan.Blockers)
-		util.SetCondition(m, migrationv1alpha1.ConditionStoragePlanned, metav1.ConditionFalse, migrationv1alpha1.ReasonPlanBlocked, message)
-		util.SetCondition(m, migrationv1alpha1.ConditionReady, metav1.ConditionFalse, migrationv1alpha1.ReasonPlanBlocked, message)
+		s.setPlanBlocked(summary, plan.Blockers)
 		return ctrl.Result{RequeueAfter: PlanningResync}, nil
 	}
-	util.SetCondition(m, migrationv1alpha1.ConditionStoragePlanned, metav1.ConditionTrue, migrationv1alpha1.ReasonCompleted, fmt.Sprintf("Planned %d volumes in %d namespaces", summary.volumes, summary.namespaces))
-	s.clearStoragePlanBlocked(m)
+	util.SetCondition(migration, migrationv1alpha1.ConditionStoragePlanned, metav1.ConditionTrue, migrationv1alpha1.ReasonCompleted, fmt.Sprintf("Planned %d volumes in %d namespaces", summary.volumes, summary.namespaces))
+	s.clearStoragePlanBlocked()
 	return ctrl.Result{}, nil
+}
+
+// setPlanBlocked reports storage blockers on StoragePlanned and Ready.
+func (s *StorageController) setPlanBlocked(summary storagePlanSummary, blockers []migrationv1alpha1.StorageWorkloadMigrationBlocker) {
+	message := storagePlanBlockedMessage(summary, blockers)
+	util.SetCondition(s.migration, migrationv1alpha1.ConditionStoragePlanned, metav1.ConditionFalse, migrationv1alpha1.ReasonPlanBlocked, message)
+	util.SetCondition(s.migration, migrationv1alpha1.ConditionReady, metav1.ConditionFalse, migrationv1alpha1.ReasonPlanBlocked, message)
 }
 
 // clearStoragePlanBlocked releases a Running migration's Ready condition from
 // PlanBlocked once storage planning passes. reconcileWorkflow keeps that
 // reason in place so a blocked plan does not flip Ready on every reconcile.
-func (s *StorageController) clearStoragePlanBlocked(m *migrationv1alpha1.VmwareCloudFoundationMigration) {
-	if m.Spec.State != migrationv1alpha1.MigrationStateRunning {
+func (s *StorageController) clearStoragePlanBlocked() {
+	migration := s.migration
+	if migration.Spec.State != migrationv1alpha1.MigrationStateRunning {
 		return
 	}
-	ready := apimeta.FindStatusCondition(m.Status.Conditions, migrationv1alpha1.ConditionReady)
+	ready := apimeta.FindStatusCondition(migration.Status.Conditions, migrationv1alpha1.ConditionReady)
 	if ready == nil || ready.Reason != migrationv1alpha1.ReasonPlanBlocked {
 		return
 	}
-	util.SetReadyRunning(m, s.Recorder)
+	util.SetReadyRunning(migration, s.Recorder)
 }
 
 // recordStoragePlannedEvent emits an event when the StoragePlanned condition
 // was added or changed relative to previous.
-func (s *StorageController) recordStoragePlannedEvent(m *migrationv1alpha1.VmwareCloudFoundationMigration, previous *metav1.Condition) {
+func (s *StorageController) recordStoragePlannedEvent(previous *metav1.Condition) {
+	migration := s.migration
 	if s.Recorder == nil {
 		return
 	}
-	condition := apimeta.FindStatusCondition(m.Status.Conditions, migrationv1alpha1.ConditionStoragePlanned)
+	condition := apimeta.FindStatusCondition(migration.Status.Conditions, migrationv1alpha1.ConditionStoragePlanned)
 	if condition == nil {
 		return
 	}
@@ -288,11 +298,11 @@ func (s *StorageController) recordStoragePlannedEvent(m *migrationv1alpha1.Vmwar
 	if condition.Status == metav1.ConditionFalse {
 		eventType = "Warning"
 	}
-	s.Recorder.Eventf(m, nil, eventType, condition.Reason, migrationv1alpha1.ConditionStoragePlanned, "%s", util.TruncateToBytes(condition.Message, util.MaxEventNoteBytes))
+	s.Recorder.Eventf(migration, nil, eventType, condition.Reason, migrationv1alpha1.ConditionStoragePlanned, "%s", util.TruncateToBytes(condition.Message, util.MaxEventNoteBytes))
 }
 
 // collectStorageInventory lists the cluster resources needed to build a storage plan.
-func (s *StorageController) collectStorageInventory(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration) (storageplan.Input, error) {
+func (s *StorageController) collectStorageInventory(ctx context.Context) (storageplan.Input, error) {
 	pvs, err := s.KubeClient.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return storageplan.Input{}, fmt.Errorf("listing PV inventory: %w", err)
@@ -318,7 +328,7 @@ func (s *StorageController) collectStorageInventory(ctx context.Context, m *migr
 		return storageplan.Input{}, err
 	}
 	return storageplan.Input{
-		Migration:          m,
+		Migration:          s.migration,
 		Infrastructure:     infra,
 		PVs:                pvs.Items,
 		PVCs:               pvcs.Items,
@@ -349,15 +359,10 @@ func (s *StorageController) getCSITopologyCategories(ctx context.Context) ([]str
 // still planned; only a lost execution permission aborts the pass.
 func (s *StorageController) writeNamespacePlans(
 	ctx context.Context,
-	m *migrationv1alpha1.VmwareCloudFoundationMigration,
 	plan *storageplan.Plan,
 	pods []corev1.Pod,
 ) (storagePlanSummary, error) {
-	namespaceNames := make([]string, 0, len(plan.NamespaceMigrationPlanInstances))
-	for ns := range plan.NamespaceMigrationPlanInstances {
-		namespaceNames = append(namespaceNames, ns)
-	}
-	sort.Strings(namespaceNames)
+	namespaceNames := plannedNamespaces(plan)
 
 	log := klog.FromContext(ctx)
 
@@ -376,7 +381,7 @@ func (s *StorageController) writeNamespacePlans(
 		summary.volumes += len(nsPlan.Volumes)
 		summary.blockedVolumes += blocked
 
-		reason, err := s.writeNamespacePlan(ctx, m, namespace, nsPlan, podsByNamespace[namespace], blocked)
+		reason, err := s.writeNamespacePlan(ctx, namespace, nsPlan, podsByNamespace[namespace], blocked)
 		if err != nil {
 			if checkErr := execution.Check(ctx); checkErr != nil {
 				return storagePlanSummary{}, checkErr
@@ -398,14 +403,14 @@ func (s *StorageController) writeNamespacePlans(
 
 // writeNamespacePlan resolves consumers and writes the plan for one namespace.
 // On failure it returns the blocker reason describing which step failed.
-func (s *StorageController) writeNamespacePlan(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, namespace string, nsPlan *storageplan.NamespacePlan, pods []corev1.Pod, blocked int) (string, error) {
+func (s *StorageController) writeNamespacePlan(ctx context.Context, namespace string, nsPlan *storageplan.NamespacePlan, pods []corev1.Pod, blocked int) (string, error) {
 	consumers, err := storageplan.Consumers(ctx, pods, namespace, nsPlan.Volumes, s.lookupStorageOwner)
 	if err != nil {
 		return "ConsumerResolutionFailed", err
 	}
 	nsPlan.Consumers = consumers
 
-	if err := s.writeStoragePlan(ctx, m, namespace, nsPlan, blocked); err != nil {
+	if err := s.writeStoragePlan(ctx, namespace, nsPlan, blocked); err != nil {
 		if apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause) {
 			return "NamespaceTerminating", err
 		}
@@ -468,26 +473,26 @@ func PlanName(m *migrationv1alpha1.VmwareCloudFoundationMigration) string {
 
 func (s *StorageController) writeStoragePlan(
 	ctx context.Context,
-	m *migrationv1alpha1.VmwareCloudFoundationMigration,
 	namespace string,
 	plan *storageplan.NamespacePlan,
 	blocked int,
 ) error {
-	key := client.ObjectKey{Namespace: namespace, Name: PlanName(m)}
+	migration := s.migration
+	key := client.ObjectKey{Namespace: namespace, Name: PlanName(migration)}
 
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		swm := &migrationv1alpha1.StorageWorkloadMigration{}
 		// Read through the API server: a stale cached ResourceVersion would
 		// make every conflict retry fail the same way.
 		err := s.permissionReader().Get(ctx, key, swm)
-		ref := migrationv1alpha1.MigrationObjectReference{Name: m.Name, UID: m.UID}
+		ref := migrationv1alpha1.MigrationObjectReference{Name: migration.Name, UID: migration.UID}
 		if apierrors.IsNotFound(err) {
 			swm = &migrationv1alpha1.StorageWorkloadMigration{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      key.Name,
 					Namespace: namespace,
 					Labels: map[string]string{
-						MigrationUIDLabel: string(m.UID),
+						MigrationUIDLabel: string(migration.UID),
 					},
 				},
 				Spec: migrationv1alpha1.StorageWorkloadMigrationSpec{
@@ -509,11 +514,11 @@ func (s *StorageController) writeStoragePlan(
 		if swm.Status.Phase != "" && swm.Status.Phase != migrationv1alpha1.StorageWorkloadMigrationPhasePlanning {
 			return nil
 		}
-		if swm.Labels[MigrationUIDLabel] != string(m.UID) {
+		if swm.Labels[MigrationUIDLabel] != string(migration.UID) {
 			if swm.Labels == nil {
 				swm.Labels = map[string]string{}
 			}
-			swm.Labels[MigrationUIDLabel] = string(m.UID)
+			swm.Labels[MigrationUIDLabel] = string(migration.UID)
 			if err := execution.Check(ctx); err != nil {
 				return err
 			}
@@ -538,7 +543,8 @@ func (s *StorageController) writeStoragePlan(
 			Message:            message,
 			ObservedGeneration: swm.Generation,
 		})
-		if reflect.DeepEqual(*previous, swm.Status) {
+		// Semantic equality compares planned sizes by value, not by format.
+		if apiequality.Semantic.DeepEqual(*previous, swm.Status) {
 			return nil
 		}
 		if err := execution.Check(ctx); err != nil {
@@ -556,14 +562,14 @@ func (s *StorageController) writeStoragePlan(
 // and plans left by an earlier migration object with a different UID. A nil
 // plan deletes every planning-phase plan, for use when storage migration is
 // disabled or the migration record is released.
-func (s *StorageController) DeleteStaleStoragePlans(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, plan *storageplan.Plan) error {
+func (s *StorageController) DeleteStaleStoragePlans(ctx context.Context, plan *storageplan.Plan) error {
 	var list migrationv1alpha1.StorageWorkloadMigrationList
 	if err := s.Client.List(ctx, &list, client.HasLabels{MigrationUIDLabel}); err != nil {
 		return fmt.Errorf("listing SWMs: %w", err)
 	}
 	for i := range list.Items {
 		swm := &list.Items[i]
-		if !isStaleStoragePlan(m, plan, swm) {
+		if !s.isStaleStoragePlan(plan, swm) {
 			continue
 		}
 		if err := execution.Check(ctx); err != nil {
@@ -578,188 +584,21 @@ func (s *StorageController) DeleteStaleStoragePlans(ctx context.Context, m *migr
 
 // isStaleStoragePlan reports whether swm is a planning record that plan no
 // longer covers. Plans past the planning phase are never deleted here.
-func isStaleStoragePlan(m *migrationv1alpha1.VmwareCloudFoundationMigration, plan *storageplan.Plan, swm *migrationv1alpha1.StorageWorkloadMigration) bool {
+func (s *StorageController) isStaleStoragePlan(plan *storageplan.Plan, swm *migrationv1alpha1.StorageWorkloadMigration) bool {
 	planning := swm.Status.Phase == "" || swm.Status.Phase == migrationv1alpha1.StorageWorkloadMigrationPhasePlanning
 	if !planning {
 		return false
 	}
 	// Only touch objects the operator wrote: the label and reference agree.
-	if swm.Labels[MigrationUIDLabel] != string(swm.Spec.MigrationRef.UID) || swm.Spec.MigrationRef.Name != m.Name {
+	if swm.Labels[MigrationUIDLabel] != string(swm.Spec.MigrationRef.UID) || swm.Spec.MigrationRef.Name != s.migration.Name {
 		return false
 	}
 	// The migration is a singleton, so a different UID means a deleted predecessor.
-	if swm.Spec.MigrationRef.UID != m.UID {
+	if swm.Spec.MigrationRef.UID != s.migration.UID {
 		return true
 	}
 	if plan == nil {
 		return true
 	}
 	return plan.NamespaceMigrationPlanInstances[swm.Namespace] == nil
-}
-
-func (s *StorageController) checkPlanPolicies(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, infra *configv1.Infrastructure, plan *storageplan.Plan, classes []storagev1.StorageClass, pvcs []corev1.PersistentVolumeClaim) error {
-	policyCtx, cancel := context.WithTimeout(ctx, policyCheckTimeout)
-	defer cancel()
-	defer func() {
-		// Log out on a fresh bounded context, as preflight does, so cached
-		// session handles are released even when policyCtx has expired.
-		logoutCtx, logoutCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer logoutCancel()
-		vsphere.ClearSessions(logoutCtx)
-	}()
-
-	classMap := map[string]*storagev1.StorageClass{}
-	for i := range classes {
-		classMap[classes[i].Name] = &classes[i]
-	}
-	claims := map[string]*corev1.PersistentVolumeClaim{}
-	for i := range pvcs {
-		claims[util.GetObjectKey(pvcs[i].Name, pvcs[i].Namespace)] = &pvcs[i]
-	}
-
-	checker := newPolicyChecker(s, m)
-	for namespace, nsPlan := range plan.NamespaceMigrationPlanInstances {
-		for i := range nsPlan.Volumes {
-			v := &nsPlan.Volumes[i]
-			if v.TargetFailureDomain == "" {
-				continue
-			}
-			pvc := claims[util.GetObjectKey(v.SourcePVC.Name, namespace)]
-			if pvc == nil {
-				continue
-			}
-			policy := customerStoragePolicy(pvc, classMap, infra.Status.InfrastructureName)
-			if policy == "" {
-				continue
-			}
-			fd := util.FindFailureDomainByName(m.Spec.FailureDomains, v.TargetFailureDomain)
-			if fd == nil {
-				continue
-			}
-			compatible, err := checker.isCompatible(policyCtx, fd, policy)
-			if err != nil {
-				return err
-			}
-			if !compatible {
-				storageplan.AddBlocker(v, "StoragePolicyMissing", fmt.Sprintf("policy %s is missing or incompatible with target datastore %s on %s", policy, fd.Topology.Datastore, fd.Server))
-			}
-		}
-	}
-	return nil
-}
-
-// customerStoragePolicy returns the storage policy named by the PVC's
-// StorageClass. It returns "" when there is no policy to check: the PVC has no
-// known StorageClass, the class names no policy, or the class uses the default
-// policy that the CSI driver operator creates in every vCenter.
-func customerStoragePolicy(pvc *corev1.PersistentVolumeClaim, classes map[string]*storagev1.StorageClass, infraName string) string {
-	if pvc.Spec.StorageClassName == nil {
-		return ""
-	}
-	sc := classes[*pvc.Spec.StorageClassName]
-	if sc == nil {
-		return ""
-	}
-	policy, _ := storageplan.Parameter(sc, "storagepolicyname")
-	if infraName != "" && policy == "openshift-storage-policy-"+infraName {
-		return ""
-	}
-	return policy
-}
-
-// profileKey identifies a storage policy on a target vCenter.
-type profileKey struct {
-	server string
-	policy string
-}
-
-// datastoreKey identifies a storage policy checked against one target datastore.
-type datastoreKey struct {
-	profileKey
-	datacenter string
-	datastore  string
-}
-
-// policyChecker checks storage policies against target vCenters. It caches
-// credentials, policy profile IDs, and datastore compatibility so volumes
-// sharing a policy and failure domain are checked once.
-type policyChecker struct {
-	controller *StorageController
-	migration  *migrationv1alpha1.VmwareCloudFoundationMigration
-	creds      map[string]credentials
-	profiles   map[profileKey]string
-	results    map[datastoreKey]bool
-}
-
-// newPolicyChecker returns a policyChecker with empty caches.
-func newPolicyChecker(s *StorageController, m *migrationv1alpha1.VmwareCloudFoundationMigration) *policyChecker {
-	return &policyChecker{
-		controller: s,
-		migration:  m,
-		creds:      map[string]credentials{},
-		profiles:   map[profileKey]string{},
-		results:    map[datastoreKey]bool{},
-	}
-}
-
-// isCompatible reports whether policy exists in fd's vCenter and matches fd's datastore.
-func (c *policyChecker) isCompatible(ctx context.Context, fd *configv1.VSpherePlatformFailureDomainSpec, policy string) (bool, error) {
-	key := datastoreKey{
-		profileKey: profileKey{server: fd.Server, policy: policy},
-		datacenter: fd.Topology.Datacenter,
-		datastore:  fd.Topology.Datastore,
-	}
-	if compatible, ok := c.results[key]; ok {
-		return compatible, nil
-	}
-
-	session, err := c.session(ctx, fd)
-	if err != nil {
-		return false, err
-	}
-	profile, err := c.profileID(ctx, session, key.profileKey)
-	if err != nil {
-		return false, err
-	}
-	compatible := false
-	if profile != "" {
-		compatible, err = vsphere.IsDatastoreCompatible(ctx, session, profile, fd.Topology.Datastore)
-		if err != nil {
-			return false, err
-		}
-	}
-	c.results[key] = compatible
-	return compatible, nil
-}
-
-// session returns a cached session for fd's vCenter and datacenter, resolving
-// credentials once per server.
-func (c *policyChecker) session(ctx context.Context, fd *configv1.VSpherePlatformFailureDomainSpec) (*vsphere.Session, error) {
-	creds, ok := c.creds[fd.Server]
-	if !ok {
-		username, password, err := util.GetTargetCredentials(ctx, c.controller.KubeClient, c.migration, fd.Server)
-		if err != nil {
-			return nil, err
-		}
-		creds = credentials{username: username, password: password}
-		c.creds[fd.Server] = creds
-	}
-	session, err := util.GetVSphereSession(ctx, fd.Server, fd.Topology.Datacenter, creds.username, creds.password)
-	if err != nil {
-		return nil, fmt.Errorf("connecting to target vCenter %s for storage policy checks: %w", fd.Server, err)
-	}
-	return session, nil
-}
-
-// profileID returns the policy's profile ID, or "" when the policy does not exist.
-func (c *policyChecker) profileID(ctx context.Context, s *vsphere.Session, key profileKey) (string, error) {
-	if profile, ok := c.profiles[key]; ok {
-		return profile, nil
-	}
-	profile, err := vsphere.GetProfileIDByName(ctx, s, key.policy)
-	if err != nil {
-		return "", err
-	}
-	c.profiles[key] = profile
-	return profile, nil
 }

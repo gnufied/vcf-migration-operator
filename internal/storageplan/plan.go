@@ -3,13 +3,16 @@ package storageplan
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
 	configv1 "github.com/openshift/api/config/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	migrationv1alpha1 "github.com/openshift/vcf-migration-operator/api/v1alpha1"
 	"github.com/openshift/vcf-migration-operator/internal/util"
@@ -20,6 +23,9 @@ const (
 	Driver = "csi.vsphere.vmware.com"
 	// TargetFailureDomainAnnotation overrides the destination of one PVC.
 	TargetFailureDomainAnnotation = "migration.openshift.io/target-failure-domain"
+
+	migratedToAnnotation = "pv.kubernetes.io/migrated-to"
+	fileVolumePrefix     = "file:"
 )
 
 // Target failure domain resolution errors. Their text is used as the volume
@@ -74,93 +80,123 @@ func blocker(reason, message string) migrationv1alpha1.StorageWorkloadMigrationB
 // Build computes volume blockers, target placement, and Pod topology compatibility.
 func Build(in Input) *Plan {
 	plan := &Plan{NamespaceMigrationPlanInstances: map[string]*NamespacePlan{}}
-	pvcs := map[string]*corev1.PersistentVolumeClaim{}
-	for i := range in.PVCs {
-		p := &in.PVCs[i]
-		pvcs[util.GetObjectKey(p.Name, p.Namespace)] = p
-	}
-	classes := map[string]*storagev1.StorageClass{}
-	for i := range in.StorageClasses {
-		sc := &in.StorageClasses[i]
-		classes[sc.Name] = sc
-	}
 
-	var sources []configv1.VSpherePlatformFailureDomainSpec
-	switch {
-	case in.Infrastructure == nil:
-		plan.Blockers = append(plan.Blockers, blocker("TopologyUnavailable", "source Infrastructure is unavailable; source failure domains cannot be resolved"))
-	case in.Infrastructure.Spec.PlatformSpec.VSphere != nil:
-		sources = in.Infrastructure.Spec.PlatformSpec.VSphere.FailureDomains
-	}
+	sources := plan.sourceFailureDomains(in.Infrastructure)
+	plan.checkFailureDomainTopology(sources, in.Migration.Spec.FailureDomains, in.TopologyCategories)
 
-	for _, target := range in.Migration.Spec.FailureDomains {
+	classes := indexStorageClasses(in.StorageClasses)
+	plan.checkStorageClassMapping(in.Migration.Spec.Storage, classes)
+
+	plan.inventoryPersistentVolumes(in, sources, classes)
+	checkPodTopology(plan, in.Pods)
+	plan.sortResults()
+	return plan
+}
+
+func (p *Plan) sourceFailureDomains(infra *configv1.Infrastructure) []configv1.VSpherePlatformFailureDomainSpec {
+	if infra == nil {
+		p.Blockers = append(p.Blockers, blocker("TopologyUnavailable", "source Infrastructure is unavailable; source failure domains cannot be resolved"))
+		return nil
+	}
+	if vsphere := infra.Spec.PlatformSpec.VSphere; vsphere != nil {
+		return vsphere.FailureDomains
+	}
+	return nil
+}
+
+func (p *Plan) checkFailureDomainTopology(sources, targets []configv1.VSpherePlatformFailureDomainSpec, categories []string) {
+	for _, target := range targets {
 		for _, source := range sources {
 			if target.Region == source.Region && target.Zone == source.Zone {
-				plan.Blockers = append(plan.Blockers, blocker("TargetTopologyOverlapsSource", fmt.Sprintf("target failure domain %s shares region and zone with source %s", target.Name, source.Name)))
+				p.Blockers = append(p.Blockers, blocker("TargetTopologyOverlapsSource", fmt.Sprintf("target failure domain %s shares region and zone with source %s", target.Name, source.Name)))
 			}
 		}
 	}
-	checkStorageClassMapping(plan, in.Migration.Spec.Storage, classes)
-	if len(in.Migration.Spec.FailureDomains) == 1 && len(in.TopologyCategories) > 0 && !standardCategories(in.TopologyCategories) {
-		plan.Blockers = append(plan.Blockers, blocker("TopologyCategoriesConflict", "use topology categories openshift-zone and openshift-region"))
+	if len(targets) == 1 && len(categories) > 0 && !standardCategories(categories) {
+		p.Blockers = append(p.Blockers, blocker("TopologyCategoriesConflict", "use topology categories openshift-zone and openshift-region"))
 	}
+}
+
+func (p *Plan) inventoryPersistentVolumes(in Input, sources []configv1.VSpherePlatformFailureDomainSpec, classes map[string]*storagev1.StorageClass) {
+	pvcs := make(map[string]*corev1.PersistentVolumeClaim, len(in.PVCs))
+	for i := range in.PVCs {
+		pvc := &in.PVCs[i]
+		pvcs[util.GetObjectKey(pvc.Name, pvc.Namespace)] = pvc
+	}
+
 	for i := range in.PVs {
 		pv := &in.PVs[i]
 		if !IsVSphereVolume(pv) {
 			continue
 		}
-		if pv.Status.Phase != corev1.VolumeBound {
-			plan.Blockers = append(plan.Blockers, blocker("UnboundVolume", fmt.Sprintf("PV %s is %s; delete or bind it before migration", pv.Name, pv.Status.Phase)))
+		pvc := p.boundClaim(pv, pvcs)
+		if pvc == nil {
 			continue
 		}
 
-		ref := pv.Spec.ClaimRef
-		var pvc *corev1.PersistentVolumeClaim
-		if ref != nil {
-			pvc = pvcs[util.GetObjectKey(ref.Name, ref.Namespace)]
-		}
-		if pvc == nil || ref.UID == "" || pvc.UID != ref.UID || pvc.Spec.VolumeName != pv.Name {
-			plan.Blockers = append(plan.Blockers, blocker("PVCBindingMismatch", fmt.Sprintf("PV %s does not have a matching PVC binding and UID", pv.Name)))
-			continue
-		}
-		// Generic ephemeral volumes are deleted with their Pod and recreated
-		// on reschedule, so they hold no data to migrate.
-		if isEphemeralVolumeClaim(pvc) {
-			continue
-		}
-
-		nsPlan := plan.NamespaceMigrationPlanInstances[pvc.Namespace]
+		nsPlan := p.NamespaceMigrationPlanInstances[pvc.Namespace]
 		if nsPlan == nil {
 			nsPlan = &NamespacePlan{}
-			plan.NamespaceMigrationPlanInstances[pvc.Namespace] = nsPlan
+			p.NamespaceMigrationPlanInstances[pvc.Namespace] = nsPlan
 			if PlatformNamespaceUnsupported(pvc.Namespace) {
-				plan.Blockers = append(plan.Blockers, blocker("PlatformNamespaceUnsupported", fmt.Sprintf("namespace %s requires an unsupported platform quiesce procedure", pvc.Namespace)))
+				p.Blockers = append(p.Blockers, blocker("PlatformNamespaceUnsupported", fmt.Sprintf("namespace %s requires an unsupported platform quiesce procedure", pvc.Namespace)))
 			}
 		}
 
 		v := planVolume(in.Migration, pv, pvc, sources, classes)
 		nsPlan.Volumes = append(nsPlan.Volumes, v)
 	}
+}
 
-	checkPodTopology(plan, in.Pods)
-	for _, nsPlan := range plan.NamespaceMigrationPlanInstances {
+func (p *Plan) boundClaim(pv *corev1.PersistentVolume, pvcs map[string]*corev1.PersistentVolumeClaim) *corev1.PersistentVolumeClaim {
+	if pv.Status.Phase != corev1.VolumeBound {
+		p.Blockers = append(p.Blockers, blocker("UnboundVolume", fmt.Sprintf("PV %s is %s; delete or bind it before migration", pv.Name, pv.Status.Phase)))
+		return nil
+	}
+
+	ref := pv.Spec.ClaimRef
+	var pvc *corev1.PersistentVolumeClaim
+	if ref != nil {
+		pvc = pvcs[util.GetObjectKey(ref.Name, ref.Namespace)]
+	}
+	if pvc == nil || ref.UID == "" || pvc.UID != ref.UID || pvc.Spec.VolumeName != pv.Name {
+		p.Blockers = append(p.Blockers, blocker("PVCBindingMismatch", fmt.Sprintf("PV %s does not have a matching PVC binding and UID", pv.Name)))
+		return nil
+	}
+	return pvc
+}
+
+func (p *Plan) sortResults() {
+	for _, nsPlan := range p.NamespaceMigrationPlanInstances {
 		sort.Slice(nsPlan.Volumes, func(i, j int) bool { return nsPlan.Volumes[i].SourcePVC.Name < nsPlan.Volumes[j].SourcePVC.Name })
 	}
-	sort.Slice(plan.Blockers, func(i, j int) bool {
-		return plan.Blockers[i].Reason+plan.Blockers[i].Message < plan.Blockers[j].Reason+plan.Blockers[j].Message
+	sort.Slice(p.Blockers, func(i, j int) bool {
+		return p.Blockers[i].Reason+p.Blockers[i].Message < p.Blockers[j].Reason+p.Blockers[j].Message
 	})
-	return plan
 }
 
 // IsVSphereVolume identifies native CSI, in-tree, and CSI-migrated vSphere volumes for inventory.
 func IsVSphereVolume(pv *corev1.PersistentVolume) bool {
-	return pv.Spec.CSI != nil && pv.Spec.CSI.Driver == Driver || pv.Spec.VsphereVolume != nil || pv.Annotations["pv.kubernetes.io/migrated-to"] == Driver
+	return pv.Spec.CSI != nil && pv.Spec.CSI.Driver == Driver || isLegacyVSphereVolume(pv)
+}
+
+// isLegacyVSphereVolume identifies in-tree and CSI-migrated vSphere volumes.
+func isLegacyVSphereVolume(pv *corev1.PersistentVolume) bool {
+	return pv.Spec.VsphereVolume != nil || pv.Annotations[migratedToAnnotation] == Driver
+}
+
+func indexStorageClasses(storageClasses []storagev1.StorageClass) map[string]*storagev1.StorageClass {
+	classes := make(map[string]*storagev1.StorageClass, len(storageClasses))
+	for i := range storageClasses {
+		sc := &storageClasses[i]
+		classes[sc.Name] = sc
+	}
+	return classes
 }
 
 // checkStorageClassMapping blocks the plan when a mapped target StorageClass
-// does not exist. Planning does not apply the mapping yet; this only ensures
-// that a configured mapping refers to classes that can provision targets.
-func checkStorageClassMapping(plan *Plan, storage *migrationv1alpha1.StorageMigrationSpec, classes map[string]*storagev1.StorageClass) {
+// does not exist, even if no inventoried volume currently uses its source.
+func (p *Plan) checkStorageClassMapping(storage *migrationv1alpha1.StorageMigrationSpec, classes map[string]*storagev1.StorageClass) {
 	if storage == nil {
 		return
 	}
@@ -168,15 +204,18 @@ func checkStorageClassMapping(plan *Plan, storage *migrationv1alpha1.StorageMigr
 		if classes[mapping.Target] != nil {
 			continue
 		}
-		plan.Blockers = append(plan.Blockers, blocker("StorageClassMappingTargetMissing", fmt.Sprintf("target StorageClass %s for source StorageClass %s does not exist", mapping.Target, mapping.Source)))
+		p.Blockers = append(p.Blockers, blocker("StorageClassMappingTargetMissing", fmt.Sprintf("target StorageClass %s for source StorageClass %s does not exist", mapping.Target, mapping.Source)))
 	}
 }
 
-// isEphemeralVolumeClaim reports whether a PVC was created for a Pod's generic
-// ephemeral volume, which the Pod controls.
-func isEphemeralVolumeClaim(pvc *corev1.PersistentVolumeClaim) bool {
+// ephemeralVolumeOwner returns the Pod controller of a PVC created for a
+// generic ephemeral volume, or nil for any other PVC.
+func ephemeralVolumeOwner(pvc *corev1.PersistentVolumeClaim) *metav1.OwnerReference {
 	owner := ControllerOwner(pvc)
-	return owner != nil && owner.APIVersion == "v1" && owner.Kind == "Pod"
+	if owner == nil || owner.APIVersion != "v1" || owner.Kind != "Pod" {
+		return nil
+	}
+	return owner
 }
 
 // supportedPlatformNamespaces lists platform namespaces that have a quiesce plan.
@@ -230,25 +269,25 @@ func sourceFailureDomain(pv *corev1.PersistentVolume, sources []configv1.VSphere
 	return ""
 }
 
-func matchesTopology(term corev1.NodeSelectorTerm, region, zone string) bool {
-	values := map[string]string{
-		"topology.csi.vmware.com/openshift-region": region,
-		"topology.csi.vmware.com/openshift-zone":   zone,
-		"topology.kubernetes.io/region":            region,
-		"topology.kubernetes.io/zone":              zone,
+// topologyValue returns the region or zone that a recognized topology key selects.
+func topologyValue(key, region, zone string) (string, bool) {
+	switch key {
+	case "topology.csi.vmware.com/openshift-region", "topology.kubernetes.io/region":
+		return region, true
+	case "topology.csi.vmware.com/openshift-zone", "topology.kubernetes.io/zone":
+		return zone, true
+	default:
+		return "", false
 	}
+}
 
+func matchesTopology(term corev1.NodeSelectorTerm, region, zone string) bool {
 	for _, req := range term.MatchExpressions {
-		value, ok := values[req.Key]
+		value, ok := topologyValue(req.Key, region, zone)
 		if !ok {
 			continue
 		}
-		contains := false
-		for _, v := range req.Values {
-			if v == value {
-				contains = true
-			}
-		}
+		contains := slices.Contains(req.Values, value)
 		switch req.Operator {
 		case corev1.NodeSelectorOpIn:
 			if !contains {
@@ -325,11 +364,13 @@ func planVolume(m *migrationv1alpha1.VmwareCloudFoundationMigration, pv *corev1.
 		SourcePV: migrationv1alpha1.StorageWorkloadMigrationSourcePV{
 			Name: pv.Name, UID: pv.UID, VolumeHandle: handle,
 		},
+		Target: &migrationv1alpha1.StorageWorkloadMigrationVolumeTarget{},
 	}
 
 	if handle == "" {
 		AddBlocker(&v, "SourceVolumeHandleMissing", fmt.Sprintf("PV %s has no CSI volume handle or in-tree vSphere volume path", pv.Name))
 	}
+	checkSourceEligibility(&v, pv, pvc)
 
 	target, err := targetFailureDomain(m, pvc, sourceFailureDomain(pv, sources))
 
@@ -338,31 +379,158 @@ func planVolume(m *migrationv1alpha1.VmwareCloudFoundationMigration, pv *corev1.
 	if err != nil {
 		AddBlocker(&v, err.Error(), "set the PVC target-failure-domain annotation to a target in spec.failureDomains")
 	}
-
-	if pv.Spec.VolumeMode != nil && *pv.Spec.VolumeMode == corev1.PersistentVolumeBlock {
-		AddBlocker(&v, "RawBlockUnsupported", "raw block volumes cannot be migrated")
+	fd := util.FindFailureDomainByName(m.Spec.FailureDomains, target)
+	if fd != nil {
+		v.Target.Server = fd.Server
+		v.Target.Datastore = fd.Topology.Datastore
 	}
 
-	var sc *storagev1.StorageClass
-	if pvc.Spec.StorageClassName != nil {
-		sc = classes[*pvc.Spec.StorageClassName]
-	}
-	if sc == nil {
-		AddBlocker(&v, "StaticVolumeUnsupported", "PVC must reference an existing StorageClass")
+	if capacity, ok := plannedCapacity(pv, pvc); ok {
+		v.Target.Capacity = &capacity
 	} else {
-		if sc.VolumeBindingMode == nil || *sc.VolumeBindingMode != storagev1.VolumeBindingWaitForFirstConsumer {
-			AddBlocker(&v, "ImmediateBindingUnsupported", "StorageClass must use WaitForFirstConsumer")
-		}
-		_, pinned := Parameter(sc, "datastoreurl")
-		if pinned || len(sc.AllowedTopologies) > 0 {
-			AddBlocker(&v, "StorageClassPinnedToSource", "remove datastoreurl and allowedTopologies from the StorageClass")
-		}
-		policy, _ := Parameter(sc, "storagepolicyname")
-		if policy == "" {
-			AddBlocker(&v, "StoragePolicyMissing", "StorageClass must specify storagepolicyname")
+		AddBlocker(&v, "VolumeSizeUnknown", fmt.Sprintf("neither PV %s capacity nor the PVC storage request is set", pv.Name))
+	}
+	resolveDataMigrationMethod(&v, m.Spec.Storage, pv)
+	resolveTargetStorageClass(&v, m.Spec.Storage, pvc, classes, fd)
+	return v
+}
+
+// checkSourceEligibility blocks bound volumes that inventory recognizes but
+// whose migration has not been verified, keeping them visible in the plan.
+func checkSourceEligibility(v *migrationv1alpha1.StorageWorkloadMigrationVolume, pv *corev1.PersistentVolume, pvc *corev1.PersistentVolumeClaim) {
+	if owner := ephemeralVolumeOwner(pvc); owner != nil {
+		AddBlocker(v, "EphemeralVolumeUnsupported", fmt.Sprintf("PVC is a generic ephemeral volume of Pod %s; it is deleted and recreated with the Pod and cannot be migrated", owner.Name))
+	}
+	if isLegacyVSphereVolume(pv) {
+		AddBlocker(v, "InTreeVolumeUnsupported", "in-tree and CSI-migrated vSphere volumes cannot be migrated: remounting them with both vCenters configured has not been verified")
+	}
+	if requiresFileVolume(pv, pvc) {
+		AddBlocker(v, "FileVolumeUnsupported", "file volumes and ReadWriteMany or ReadOnlyMany access modes cannot be migrated: target file volume provisioning has not been verified")
+	}
+}
+
+// requiresFileVolume reports whether the volume is a vSAN file volume or uses
+// an access mode that vSphere CSI provisions only with file volumes.
+func requiresFileVolume(pv *corev1.PersistentVolume, pvc *corev1.PersistentVolumeClaim) bool {
+	if pv.Spec.CSI != nil && strings.HasPrefix(pv.Spec.CSI.VolumeHandle, fileVolumePrefix) {
+		return true
+	}
+	for _, mode := range slices.Concat(pv.Spec.AccessModes, pvc.Spec.AccessModes) {
+		if mode != corev1.ReadWriteOnce && mode != corev1.ReadWriteOncePod {
+			return true
 		}
 	}
-	return v
+	return false
+}
+
+// plannedCapacity returns the target size: the larger of the PV capacity and
+// the PVC storage request. It reports false when neither is set.
+func plannedCapacity(pv *corev1.PersistentVolume, pvc *corev1.PersistentVolumeClaim) (resource.Quantity, bool) {
+	capacity := pv.Spec.Capacity[corev1.ResourceStorage]
+	request := pvc.Spec.Resources.Requests[corev1.ResourceStorage]
+	if request.Cmp(capacity) > 0 {
+		capacity = request
+	}
+	return capacity.DeepCopy(), !capacity.IsZero()
+}
+
+// resolveDataMigrationMethod selects the concrete mover for the configured
+// strategy and checks, without side effects, that it can copy pv. The initial
+// build resolves both Auto and Rsync to Rsync.
+func resolveDataMigrationMethod(v *migrationv1alpha1.StorageWorkloadMigrationVolume, storage *migrationv1alpha1.StorageMigrationSpec, pv *corev1.PersistentVolume) {
+	strategy := migrationv1alpha1.VolumeDataMigrationStrategyAuto
+	if storage != nil && storage.DataMigrationStrategy != "" {
+		strategy = storage.DataMigrationStrategy
+	}
+	switch strategy {
+	case migrationv1alpha1.VolumeDataMigrationStrategyAuto, migrationv1alpha1.VolumeDataMigrationStrategyRsync:
+		v.DataMigrationMethod = migrationv1alpha1.StorageDataMigrationMethodRsync
+	default:
+		AddBlocker(v, "DataMigrationStrategyUnsupported", fmt.Sprintf("data migration strategy %s is not supported", strategy))
+		return
+	}
+	if pv.Spec.VolumeMode != nil && *pv.Spec.VolumeMode == corev1.PersistentVolumeBlock {
+		AddBlocker(v, "RawBlockUnsupported", "the Rsync mover copies only Filesystem volumes; raw block volumes cannot be migrated")
+	}
+}
+
+// resolveTargetStorageClass records the effective target StorageClass, which
+// is the mapped target when spec.storage.storageClassMapping has an entry for
+// the PVC's class and the PVC's class otherwise, and blocks the volume unless
+// that class can provision it in the target failure domain fd. A restricted
+// source class is therefore allowed only with a suitable mapping. The target
+// datastore URL and policy compatibility need vCenter and are checked later.
+func resolveTargetStorageClass(v *migrationv1alpha1.StorageWorkloadMigrationVolume, storage *migrationv1alpha1.StorageMigrationSpec, pvc *corev1.PersistentVolumeClaim, classes map[string]*storagev1.StorageClass, fd *configv1.VSpherePlatformFailureDomainSpec) {
+	source := ptr.Deref(pvc.Spec.StorageClassName, "")
+	if source == "" {
+		AddBlocker(v, "StaticVolumeUnsupported", "PVC must reference a StorageClass")
+		return
+	}
+	name, mapped := mappedStorageClass(storage, source)
+	sc := classes[name]
+	if sc == nil {
+		if mapped {
+			AddBlocker(v, "TargetStorageClassMissing", fmt.Sprintf("target StorageClass %s for source StorageClass %s does not exist", name, source))
+		} else {
+			AddBlocker(v, "StaticVolumeUnsupported", "PVC must reference an existing StorageClass")
+		}
+		return
+	}
+	v.Target.StorageClass = &migrationv1alpha1.MigrationObjectReference{Name: sc.Name, UID: sc.UID}
+	policy, _ := Parameter(sc, "storagepolicyname")
+	v.Target.StoragePolicyName = policy
+
+	class, remedy := "StorageClass "+sc.Name, "; map it to a suitable target StorageClass in spec.storage.storageClassMapping"
+	if mapped {
+		class, remedy = fmt.Sprintf("target StorageClass %s (mapped from %s)", sc.Name, source), ""
+	}
+	if sc.Provisioner != Driver {
+		AddBlocker(v, "TargetProvisionerUnsupported", fmt.Sprintf("%s must use provisioner %s%s", class, Driver, remedy))
+	}
+	if sc.VolumeBindingMode == nil || *sc.VolumeBindingMode != storagev1.VolumeBindingWaitForFirstConsumer {
+		AddBlocker(v, "ImmediateBindingUnsupported", fmt.Sprintf("%s must use WaitForFirstConsumer%s", class, remedy))
+	}
+	if fd != nil && !allowsFailureDomain(sc, fd) {
+		AddBlocker(v, "StorageClassPinnedToSource", fmt.Sprintf("%s allowedTopologies exclude target failure domain %s%s", class, fd.Name, remedy))
+	}
+	if sc.ReclaimPolicy == nil || *sc.ReclaimPolicy != corev1.PersistentVolumeReclaimRetain {
+		AddBlocker(v, "ReclaimPolicyNotRetain", fmt.Sprintf("%s must use reclaimPolicy Retain so a lost target claim does not delete the disk%s", class, remedy))
+	}
+	if policy == "" {
+		AddBlocker(v, "StoragePolicyMissing", fmt.Sprintf("%s must specify storagepolicyname%s", class, remedy))
+	}
+}
+
+// mappedStorageClass returns the mapped target for source, if any.
+func mappedStorageClass(storage *migrationv1alpha1.StorageMigrationSpec, source string) (string, bool) {
+	if storage != nil {
+		for _, mapping := range storage.StorageClassMapping {
+			if mapping.Source == source {
+				return mapping.Target, true
+			}
+		}
+	}
+	return source, false
+}
+
+// allowsFailureDomain reports whether the class's allowedTopologies admit fd.
+// Empty terms and terms with unrecognized keys conservatively admit nothing.
+func allowsFailureDomain(sc *storagev1.StorageClass, fd *configv1.VSpherePlatformFailureDomainSpec) bool {
+	if len(sc.AllowedTopologies) == 0 {
+		return true
+	}
+	return slices.ContainsFunc(sc.AllowedTopologies, func(term corev1.TopologySelectorTerm) bool {
+		if len(term.MatchLabelExpressions) == 0 {
+			return false
+		}
+		for _, req := range term.MatchLabelExpressions {
+			value, ok := topologyValue(req.Key, fd.Region, fd.Zone)
+			if !ok || !slices.Contains(req.Values, value) {
+				return false
+			}
+		}
+		return true
+	})
 }
 
 func checkPodTopology(plan *Plan, pods []corev1.Pod) {
