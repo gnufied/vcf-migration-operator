@@ -218,6 +218,15 @@ spec:
                       x-kubernetes-list-map-keys:
                       - reason
                       x-kubernetes-list-type: map
+                    dataMigrationMethod:
+                      description: |-
+                        DataMigrationMethod is the concrete mover resolved from the migration's
+                        spec.storage.dataMigrationStrategy. Both Auto and Rsync currently resolve
+                        to Rsync. It is omitted when no supported mover resolves, and the volume
+                        is blocked.
+                      enum:
+                      - Rsync
+                      type: string
                     sourcePV:
                       description: SourcePV identifies the bound source PV and CSI
                         volume.
@@ -261,6 +270,65 @@ spec:
                       required:
                       - name
                       - uid
+                      type: object
+                    target:
+                      description: |-
+                        Target records the resolved inputs for provisioning the target volume.
+                        Inputs that cannot be resolved are omitted and the volume is blocked.
+                      properties:
+                        capacity:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          description: |-
+                            Capacity is the planned target size: the larger of the source PV
+                            capacity and the source PVC storage request. It is omitted when neither
+                            is set.
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        datastore:
+                          description: |-
+                            Datastore is the datastore of the target failure domain. It is omitted
+                            while the target failure domain is unresolved.
+                          maxLength: 2048
+                          minLength: 1
+                          type: string
+                        server:
+                          description: |-
+                            Server is the vCenter of the target failure domain. It is omitted while
+                            the target failure domain is unresolved.
+                          maxLength: 255
+                          minLength: 1
+                          type: string
+                        storageClass:
+                          description: |-
+                            StorageClass identifies the effective target StorageClass: the
+                            spec.storage.storageClassMapping target for the source PVC's class, or
+                            the source class when it is not mapped. It is omitted when that class
+                            does not exist.
+                          properties:
+                            name:
+                              description: Name is the object name.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            uid:
+                              description: UID is the identity of the object; same-name
+                                replacements must not be adopted.
+                              maxLength: 128
+                              minLength: 1
+                              type: string
+                          required:
+                          - name
+                          - uid
+                          type: object
+                        storagePolicyName:
+                          description: |-
+                            StoragePolicyName is the storagepolicyname parameter of the effective
+                            target StorageClass. It is omitted when the class names no policy.
+                          maxLength: 1024
+                          minLength: 1
+                          type: string
                       type: object
                     targetFailureDomain:
                       description: TargetFailureDomain is the resolved target failure

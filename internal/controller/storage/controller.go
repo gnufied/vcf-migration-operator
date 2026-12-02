@@ -21,21 +21,8 @@ import (
 // Controller defines the interface boundary between the main migration
 // reconciler and storage migration orchestration.
 type Controller interface {
-	// EnsureStoragePlanned computes and persists per-namespace storage plans
-	// (StorageWorkloadMigration resources) and updates ConditionStoragePlanned.
-	EnsureStoragePlanned(ctx context.Context, migration *migrationv1alpha1.VmwareCloudFoundationMigration) (ctrl.Result, error)
-
-	// DeleteStaleStoragePlans deletes planning records not covered by plan.
-	// A nil plan removes all planning records owned by this migration or its predecessors.
-	DeleteStaleStoragePlans(ctx context.Context, migration *migrationv1alpha1.VmwareCloudFoundationMigration, plan *storageplan.Plan) error
-
-	// BlockUnsupportedStorageMigration guards the execution boundary until storage
-	// migration execution is implemented, reporting whether execution was blocked.
-	BlockUnsupportedStorageMigration(migration *migrationv1alpha1.VmwareCloudFoundationMigration) bool
-
-	// ShouldRefreshPlan reports whether storage planning should re-run before
-	// execution starts because inventory may have changed.
-	ShouldRefreshPlan(migration *migrationv1alpha1.VmwareCloudFoundationMigration) bool
+	// ForMigration binds storage operations to the migration for one reconcile.
+	ForMigration(migration *migrationv1alpha1.VmwareCloudFoundationMigration) MigrationController
 
 	// CheckStorageManagement validates vSphere CSI driver and Storage operator
 	// management states during preflight. It returns a non-fatal warning when
@@ -44,6 +31,25 @@ type Controller interface {
 
 	// SetupWatches registers storage-specific watches on the controller builder.
 	SetupWatches(bldr *builder.Builder) *builder.Builder
+}
+
+// MigrationController handles storage operations for one reconcile.
+type MigrationController interface {
+	// EnsureStoragePlanned computes and persists per-namespace storage plans
+	// (StorageWorkloadMigration resources) and updates ConditionStoragePlanned.
+	EnsureStoragePlanned(ctx context.Context) (ctrl.Result, error)
+
+	// DeleteStaleStoragePlans deletes planning records not covered by plan.
+	// A nil plan removes all planning records owned by this migration or its predecessors.
+	DeleteStaleStoragePlans(ctx context.Context, plan *storageplan.Plan) error
+
+	// BlockUnsupportedStorageMigration guards the execution boundary until storage
+	// migration execution is implemented, reporting whether execution was blocked.
+	BlockUnsupportedStorageMigration() bool
+
+	// ShouldRefreshPlan reports whether storage planning should re-run before
+	// execution starts because inventory may have changed.
+	ShouldRefreshPlan() bool
 }
 
 // StorageController manages storage migration planning and workload migration
@@ -56,6 +62,11 @@ type StorageController struct {
 	ConfigClient  configclient.Interface
 	DynamicClient dynamic.Interface
 	Recorder      events.EventRecorder
+	// TargetReader reads target datastores and storage policies for planning.
+	// When nil, each pass connects to the target vCenters in the migration spec.
+	TargetReader TargetReader
+
+	migration *migrationv1alpha1.VmwareCloudFoundationMigration
 }
 
 var _ Controller = (*StorageController)(nil)
@@ -77,6 +88,15 @@ func NewStorageController(
 		DynamicClient: dynamicClient,
 		Recorder:      recorder,
 	}
+}
+
+// ForMigration returns a copy of the controller bound to the reconcile's
+// migration object. Storage status changes are visible to the caller, while
+// the shared controller used by watches holds no reconcile state.
+func (s *StorageController) ForMigration(migration *migrationv1alpha1.VmwareCloudFoundationMigration) MigrationController {
+	scoped := *s
+	scoped.migration = migration
+	return &scoped
 }
 
 // SetupWatches registers storage-specific watches on the controller builder.
