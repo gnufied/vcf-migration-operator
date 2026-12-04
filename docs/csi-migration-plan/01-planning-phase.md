@@ -33,10 +33,10 @@ does not qualify. A direct start reports `Ready=False` with reason
 - `Pending` (default): no migration workflow runs.
 - `Planning`: stops after the planning conditions without setting `startTime`.
 - `Running`: with storage enabled, refreshes the namespace SWMs. If there
-  are no blockers, sets `Ready=False` with reason
-  `StorageExecutionUnsupported` and leaves `StoragePlanned=True`. This happens
-  even with zero inventoried volumes, before `startTime` or any disruptive
-  condition. With storage migration disabled, the compute workflow can proceed.
+  are no blockers, records `status.startTime` and `status.storageMigrationSelected`
+  and reports `Ready=False` with reason `StorageExecutionUnsupported`, even with
+  zero inventoried volumes. It makes no infrastructure changes. With storage
+  disabled, compute can proceed only if storage was never selected.
 - `Paused`: stops the workflow and reports `Ready=False`, reason `Paused`,
   for an in-progress migration. Resume by setting `Running`.
 
@@ -62,20 +62,22 @@ requeue after five minutes (`storage.PlanningResync`).
 Before `status.startTime` is set, a planning condition is complete only if it
 is `True` for the current `metadata.generation`. Changing `spec.state` from
 `Planning` to `Running`, or editing other spec fields, triggers revalidation.
-With storage enabled, once preflight passes, the `StoragePlanned` handler runs
-on every pre-start pass, even if it already succeeded in the same generation.
-This includes PVC events and the periodic resync (section 3.10). Both
-`Planning` and pre-start `Running` create or update SWMs when namespaces
-or their volumes change. Unchanged SWMs are left alone. A volume blocker
-is recorded on its SWM and contributes to the parent `PlanBlocked` status.
+With storage enabled, once preflight passes, the `StoragePlanned` handler
+rechecks inventory even if it already succeeded in the same generation. This
+includes PVC events and the periodic resync (section 3.10). SWMs still in
+`Planning` are updated when namespaces or their volumes change, including while
+the recorded storage workflow is waiting for execution support. Unchanged SWMs
+are left alone. A volume blocker is recorded on its SWM and contributes to the
+parent `PlanBlocked` status.
 The `StoragePlanningAccepted` condition records that the migration entered
 `Running` after successful planning. New blockers can make `StoragePlanned`
 false; the controller retries them in `Running` without requiring another
 planning pass.
 
-The reconciler persists `status.startTime` before the first disruptive handler
-it runs, not when it first sees `Running`. Once `startTime` is set, planning
-conditions that are `True` stay complete across generation changes.
+The reconciler persists `status.startTime` after successful revalidation, before
+making infrastructure changes. Once it is set, the infrastructure preflight
+stays complete across generation changes, while the recorded storage workflow
+continues to refresh its storage inventory.
 
 ### Status and execution guards
 
@@ -285,7 +287,8 @@ error path instead.
 
 The metadata-only PVC watch (`builder.OnlyMetadata`) enqueues the singleton
 `cluster` migration when storage is enabled, the state is `Planning` or
-`Running`, and `startTime` is unset. Updates to generation, annotations,
+`Running`, and either `startTime` is unset or the storage workflow was recorded.
+Updates to generation, annotations,
 owner references, or deletion timestamp can trigger a refresh; an update
 that only changes server-managed metadata does not. The planner lists PVs,
 PVCs, Pods, and StorageClasses with `KubeClient` on each pass. Changes without
@@ -394,8 +397,8 @@ The planner does not list Namespace objects.
 - [x] Expose SWM status for volume identities, target domains, consumers, and blockers.
 - [x] Expose resolved target inputs and the concrete mover per SWM volume;
   envtest validates the generated schema.
-- [x] Reject newly enabling `migrateStorage` after `startTime`;
-  [envtest](../../internal/controller/storage_planning_envtest_test.go) covers this rule.
+- [x] Reject changes to `migrateStorage` after `status.startTime` is set;
+  [API tests](../../api/v1alpha1/transition_validation_test.go) cover this rule.
 - [x] Use CEL to allow `spec.storage` edits only before `startTime` and only
   when both the old and new states are `Pending` or `Planning`.
 

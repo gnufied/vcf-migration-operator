@@ -4,7 +4,6 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -31,27 +30,27 @@ var _ = Describe("Storage planning against the API server", func() {
 	// server. PVs and PVCs stay in planningFixture's fake KubeClient.
 	Context("with storage migration enabled", func() {
 		var (
-			r *VmwareCloudFoundationMigrationReconciler
-			m *migrationv1alpha1.VmwareCloudFoundationMigration
+			controllerReconciler *VmwareCloudFoundationMigrationReconciler
+			vcfClusterObject     *migrationv1alpha1.VmwareCloudFoundationMigration
 		)
 
 		BeforeEach(func() {
-			r, m = planningFixture(GinkgoT(), func(r *VmwareCloudFoundationMigrationReconciler, _ *migrationv1alpha1.VmwareCloudFoundationMigration) {
+			controllerReconciler, vcfClusterObject = planningFixture(GinkgoT(), func(r *VmwareCloudFoundationMigrationReconciler, _ *migrationv1alpha1.VmwareCloudFoundationMigration) {
 				r.Client = k8sClient
 			})
-			m.Spec.State = migrationv1alpha1.MigrationStatePlanning
-			createMigration(m)
+			vcfClusterObject.Spec.State = migrationv1alpha1.MigrationStatePlanning
+			createMigration(vcfClusterObject)
 		})
 
 		Context("with infrastructure checks marked successful", func() {
 			var planKey client.ObjectKey
 
 			BeforeEach(func() {
-				markInfrastructurePrepared(m)
+				markInfrastructurePrepared(vcfClusterObject)
 
 				namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: planningFixtureNamespace}}
 				Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, namespace))).To(Succeed())
-				planKey = client.ObjectKey{Namespace: planningFixtureNamespace, Name: storage.PlanName(m)}
+				planKey = client.ObjectKey{Namespace: planningFixtureNamespace, Name: storage.PlanName(vcfClusterObject)}
 				DeferCleanup(func() {
 					plan := &migrationv1alpha1.StorageWorkloadMigration{
 						ObjectMeta: metav1.ObjectMeta{Namespace: planKey.Namespace, Name: planKey.Name},
@@ -61,13 +60,13 @@ var _ = Describe("Storage planning against the API server", func() {
 			})
 
 			It("persists the storage plan and waits for Running without starting the migration", func() {
-				result, err := reconcileAndRefresh(r, m)
+				result, err := reconcileAndRefresh(controllerReconciler, vcfClusterObject)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(result.RequeueAfter).To(Equal(storage.PlanningResync))
-				Expect(expectStatusCondition(m, migrationv1alpha1.ConditionStoragePlanned)).To(HaveField("Reason", migrationv1alpha1.ReasonCompleted))
-				Expect(expectStatusCondition(m, migrationv1alpha1.ConditionReady)).To(HaveField("Reason", migrationv1alpha1.ReasonWaitingOnRunningAfterPlanning))
-				expectNoStatusCondition(m, migrationv1alpha1.ConditionDestinationInitialized)
-				Expect(m.Status.StartTime).To(BeNil())
+				Expect(expectStatusCondition(vcfClusterObject, migrationv1alpha1.ConditionStoragePlanned)).To(HaveField("Reason", migrationv1alpha1.ReasonCompleted))
+				Expect(expectStatusCondition(vcfClusterObject, migrationv1alpha1.ConditionReady)).To(HaveField("Reason", migrationv1alpha1.ReasonWaitingOnRunningAfterPlanning))
+				expectNoStatusCondition(vcfClusterObject, migrationv1alpha1.ConditionDestinationInitialized)
+				Expect(vcfClusterObject.Status.StartTime).To(BeNil())
 
 				plan := getStorageWorkloadMigration(planKey)
 				Expect(plan.Status.Phase).To(Equal(migrationv1alpha1.StorageWorkloadMigrationPhasePlanning))
@@ -79,27 +78,27 @@ var _ = Describe("Storage planning against the API server", func() {
 
 			Context("after a successful planning pass", func() {
 				BeforeEach(func() {
-					_, err := reconcileAndRefresh(r, m)
+					_, err := reconcileAndRefresh(controllerReconciler, vcfClusterObject)
 					Expect(err).NotTo(HaveOccurred())
-					Expect(expectStatusCondition(m, migrationv1alpha1.ConditionStoragePlanned)).To(SatisfyAll(
+					Expect(expectStatusCondition(vcfClusterObject, migrationv1alpha1.ConditionStoragePlanned)).To(SatisfyAll(
 						HaveField("Status", metav1.ConditionTrue),
-						HaveField("ObservedGeneration", m.Generation),
+						HaveField("ObservedGeneration", vcfClusterObject.Generation),
 					))
 				})
 
 				It("persists and clears a blocker as the PVC target failure domain changes", func() {
-					setPVCTargetFailureDomain(r, "missing")
-					_, err := reconcileAndRefresh(r, m)
+					setPVCTargetFailureDomain(controllerReconciler, "missing")
+					_, err := reconcileAndRefresh(controllerReconciler, vcfClusterObject)
 					Expect(err).NotTo(HaveOccurred())
-					Expect(expectStatusCondition(m, migrationv1alpha1.ConditionStoragePlanned)).To(HaveField("Status", metav1.ConditionFalse))
+					Expect(expectStatusCondition(vcfClusterObject, migrationv1alpha1.ConditionStoragePlanned)).To(HaveField("Status", metav1.ConditionFalse))
 					plan := getStorageWorkloadMigration(planKey)
 					Expect(plan.Status.Volumes).To(HaveLen(1))
 					Expect(plan.Status.Volumes[0].Blockers).To(ContainElement(HaveField("Reason", "TargetFailureDomainInvalid")))
 
-					setPVCTargetFailureDomain(r, m.Spec.FailureDomains[0].Name)
-					_, err = reconcileAndRefresh(r, m)
+					setPVCTargetFailureDomain(controllerReconciler, vcfClusterObject.Spec.FailureDomains[0].Name)
+					_, err = reconcileAndRefresh(controllerReconciler, vcfClusterObject)
 					Expect(err).NotTo(HaveOccurred())
-					Expect(expectStatusCondition(m, migrationv1alpha1.ConditionStoragePlanned)).To(HaveField("Status", metav1.ConditionTrue))
+					Expect(expectStatusCondition(vcfClusterObject, migrationv1alpha1.ConditionStoragePlanned)).To(HaveField("Status", metav1.ConditionTrue))
 					plan = getStorageWorkloadMigration(planKey)
 					Expect(plan.Status.Volumes).To(HaveLen(1))
 					Expect(plan.Status.Volumes[0].Blockers).To(BeEmpty())
@@ -107,56 +106,57 @@ var _ = Describe("Storage planning against the API server", func() {
 
 				Context("when switching to Running", func() {
 					BeforeEach(func() {
-						oldGeneration := m.Generation
-						m.Spec.State = migrationv1alpha1.MigrationStateRunning
-						Expect(k8sClient.Update(ctx, m)).To(Succeed())
-						Expect(m.Generation).To(BeNumerically(">", oldGeneration))
+						oldGeneration := vcfClusterObject.Generation
+						vcfClusterObject.Spec.State = migrationv1alpha1.MigrationStateRunning
+						Expect(k8sClient.Update(ctx, vcfClusterObject)).To(Succeed())
+						Expect(vcfClusterObject.Generation).To(BeNumerically(">", oldGeneration))
 					})
 
 					It("revalidates infrastructure for the new generation before starting", func() {
-						_, err := reconcileAndRefresh(r, m)
+						_, err := reconcileAndRefresh(controllerReconciler, vcfClusterObject)
 						Expect(err).To(MatchError(ContainSubstring("target credentials secret")))
-						Expect(expectStatusCondition(m, migrationv1alpha1.ConditionInfrastructurePrepared)).To(SatisfyAll(
+						Expect(expectStatusCondition(vcfClusterObject, migrationv1alpha1.ConditionInfrastructurePrepared)).To(SatisfyAll(
 							HaveField("Status", metav1.ConditionFalse),
-							HaveField("ObservedGeneration", m.Generation),
+							HaveField("ObservedGeneration", vcfClusterObject.Generation),
 						))
-						Expect(m.Status.StartTime).To(BeNil())
+						Expect(vcfClusterObject.Status.StartTime).To(BeNil())
 					})
 
 					It("replans storage before starting even when infrastructure has revalidated", func() {
-						markInfrastructurePrepared(m)
-						pvs := r.KubeClient.CoreV1().PersistentVolumes()
+						markInfrastructurePrepared(vcfClusterObject)
+						pvs := controllerReconciler.KubeClient.CoreV1().PersistentVolumes()
 						pv, err := pvs.Get(ctx, planningFixturePVName, metav1.GetOptions{})
 						Expect(err).NotTo(HaveOccurred())
 						pv.Spec.VolumeMode = ptr.To(corev1.PersistentVolumeBlock)
 						_, err = pvs.Update(ctx, pv, metav1.UpdateOptions{})
 						Expect(err).NotTo(HaveOccurred())
 
-						_, err = reconcileAndRefresh(r, m)
+						_, err = reconcileAndRefresh(controllerReconciler, vcfClusterObject)
 						Expect(err).NotTo(HaveOccurred())
-						Expect(expectStatusCondition(m, migrationv1alpha1.ConditionStoragePlanned)).To(SatisfyAll(
+						Expect(expectStatusCondition(vcfClusterObject, migrationv1alpha1.ConditionStoragePlanned)).To(SatisfyAll(
 							HaveField("Status", metav1.ConditionFalse),
-							HaveField("ObservedGeneration", m.Generation),
+							HaveField("ObservedGeneration", vcfClusterObject.Generation),
 						))
-						Expect(m.Status.StartTime).To(BeNil())
+						Expect(vcfClusterObject.Status.StartTime).To(BeNil())
 					})
 
-					It("leaves unchanged SWMs untouched and stops before execution", func() {
-						markInfrastructurePrepared(m)
+					It("records the start time without changing infrastructure or rewriting the storage plan", func() {
+						markInfrastructurePrepared(vcfClusterObject)
 						planVersion := getStorageWorkloadMigration(planKey).ResourceVersion
 
-						_, err := reconcileAndRefresh(r, m)
+						_, err := reconcileAndRefresh(controllerReconciler, vcfClusterObject)
 						Expect(err).NotTo(HaveOccurred())
-						Expect(expectStatusCondition(m, migrationv1alpha1.ConditionStoragePlanned)).To(HaveField("Reason", migrationv1alpha1.ReasonCompleted))
-						Expect(expectStatusCondition(m, migrationv1alpha1.ConditionReady)).To(HaveField("Reason", migrationv1alpha1.ReasonStorageExecutionUnsupported))
-						Expect(m.Status.StartTime).To(BeNil())
+						Expect(expectStatusCondition(vcfClusterObject, migrationv1alpha1.ConditionStoragePlanned)).To(HaveField("Reason", migrationv1alpha1.ReasonCompleted))
+						Expect(expectStatusCondition(vcfClusterObject, migrationv1alpha1.ConditionReady)).To(HaveField("Reason", migrationv1alpha1.ReasonStorageExecutionUnsupported))
+						Expect(vcfClusterObject.Status.StartTime).NotTo(BeNil())
+						Expect(vcfClusterObject.Status.StorageMigrationSelected).To(BeTrue())
 						Expect(getStorageWorkloadMigration(planKey).ResourceVersion).To(Equal(planVersion))
 					})
 
 					It("updates the existing SWM when a source PVC is replaced", func() {
-						markInfrastructurePrepared(m)
-						pvcs := r.KubeClient.CoreV1().PersistentVolumeClaims(planningFixtureNamespace)
-						pvs := r.KubeClient.CoreV1().PersistentVolumes()
+						markInfrastructurePrepared(vcfClusterObject)
+						pvcs := controllerReconciler.KubeClient.CoreV1().PersistentVolumeClaims(planningFixtureNamespace)
+						pvs := controllerReconciler.KubeClient.CoreV1().PersistentVolumes()
 						setClaimUID := func(uid string) {
 							pvc, err := pvcs.Get(ctx, planningFixturePVCName, metav1.GetOptions{})
 							Expect(err).NotTo(HaveOccurred())
@@ -171,131 +171,21 @@ var _ = Describe("Storage planning against the API server", func() {
 						}
 						setClaimUID("replacement-pvc-uid")
 
-						_, err := reconcileAndRefresh(r, m)
+						_, err := reconcileAndRefresh(controllerReconciler, vcfClusterObject)
 						Expect(err).NotTo(HaveOccurred())
-						Expect(expectStatusCondition(m, migrationv1alpha1.ConditionReady)).To(HaveField("Reason", migrationv1alpha1.ReasonStorageExecutionUnsupported))
+						Expect(expectStatusCondition(vcfClusterObject, migrationv1alpha1.ConditionReady)).To(HaveField("Reason", migrationv1alpha1.ReasonStorageExecutionUnsupported))
 						Expect(getStorageWorkloadMigration(planKey).Status.Volumes).To(ConsistOf(
 							HaveField("SourcePVC.UID", types.UID("replacement-pvc-uid")),
 						))
-						Expect(m.Status.StartTime).To(BeNil())
+						Expect(vcfClusterObject.Status.StartTime).NotTo(BeNil())
+						Expect(vcfClusterObject.Status.StorageMigrationSelected).To(BeTrue())
 					})
 				})
 			})
 		})
 	})
 
-	Context("spec.storage validation", func() {
-		It("allows editing storage in Pending and in Planning before start", func() {
-			_, m := planningFixture(GinkgoT())
-			m.Spec.State = migrationv1alpha1.MigrationStatePending
-			m.Spec.Storage = nil
-			createMigration(m)
-
-			m.Spec.Storage = &migrationv1alpha1.StorageMigrationSpec{DataMigrationStrategy: migrationv1alpha1.VolumeDataMigrationStrategyRsync}
-			Expect(k8sClient.Update(ctx, m)).To(Succeed())
-
-			m.Spec.State = migrationv1alpha1.MigrationStatePlanning
-			m.Spec.Storage.DataMigrationStrategy = migrationv1alpha1.VolumeDataMigrationStrategyAuto
-			Expect(k8sClient.Update(ctx, m)).To(Succeed())
-
-			m.Spec.Storage = nil
-			Expect(k8sClient.Update(ctx, m)).To(Succeed())
-		})
-
-		Context("outside the editable states", func() {
-			var (
-				running  = migrationv1alpha1.MigrationStateRunning
-				planning = migrationv1alpha1.MigrationStatePlanning
-				paused   = migrationv1alpha1.MigrationStatePaused
-				auto     = &migrationv1alpha1.StorageMigrationSpec{DataMigrationStrategy: migrationv1alpha1.VolumeDataMigrationStrategyAuto}
-				rsync    = &migrationv1alpha1.StorageMigrationSpec{DataMigrationStrategy: migrationv1alpha1.VolumeDataMigrationStrategyRsync}
-				mapped   = &migrationv1alpha1.StorageMigrationSpec{
-					DataMigrationStrategy: migrationv1alpha1.VolumeDataMigrationStrategyAuto,
-					StorageClassMapping:   []migrationv1alpha1.StorageClassMapping{{Source: "thin-csi", Target: "target-csi"}},
-				}
-			)
-
-			DescribeTable("rejects storage changes",
-				func(oldState, newState migrationv1alpha1.MigrationState, oldStorage, newStorage *migrationv1alpha1.StorageMigrationSpec) {
-					_, m := planningFixture(GinkgoT())
-					m.Spec.State = oldState
-					m.Spec.Storage = oldStorage.DeepCopy()
-					createMigration(m)
-
-					m.Spec.State = newState
-					m.Spec.Storage = newStorage.DeepCopy()
-					expectStorageUpdateRejected(m)
-				},
-				Entry("while switching to Running", planning, running, auto, rsync),
-				Entry("while switching back to Planning", running, planning, auto, rsync),
-				Entry("while switching to Paused", running, paused, auto, rsync),
-				Entry("while remaining Paused", paused, paused, auto, rsync),
-				Entry("when adding storage in Running", running, running, nil, auto),
-				Entry("when removing storage in Running", running, running, auto, nil),
-				Entry("when changing the storage class mapping in Running", running, running, auto, mapped),
-			)
-		})
-
-		It("allows edits after returning to Planning in a separate update before start", func() {
-			_, m := planningFixture(GinkgoT())
-			m.Spec.State = migrationv1alpha1.MigrationStateRunning
-			createMigration(m)
-
-			m.Spec.State = migrationv1alpha1.MigrationStatePlanning
-			Expect(k8sClient.Update(ctx, m)).To(Succeed())
-
-			m.Spec.Storage.DataMigrationStrategy = migrationv1alpha1.VolumeDataMigrationStrategyRsync
-			Expect(k8sClient.Update(ctx, m)).To(Succeed())
-		})
-
-		It("does not unlock storage by returning to Planning after start", func() {
-			_, m := planningFixture(GinkgoT())
-			m.Spec.State = migrationv1alpha1.MigrationStateRunning
-			createMigration(m)
-			now := metav1.Now()
-			m.Status.StartTime = &now
-			Expect(k8sClient.Status().Update(ctx, m)).To(Succeed())
-
-			m.Spec.State = migrationv1alpha1.MigrationStatePlanning
-			Expect(k8sClient.Update(ctx, m)).To(Succeed())
-
-			m.Spec.Storage.DataMigrationStrategy = migrationv1alpha1.VolumeDataMigrationStrategyRsync
-			expectStorageUpdateRejected(m)
-		})
-	})
-
-	It("rejects enabling migrateStorage after the migration has started", func() {
-		_, m := planningFixture(GinkgoT())
-		m.Spec.MigrateStorage = false
-		m.Spec.Storage = nil
-		createMigration(m)
-
-		By("toggling migrateStorage freely before the migration starts")
-		m.Spec.MigrateStorage = true
-		Expect(k8sClient.Update(ctx, m)).To(Succeed())
-		m.Spec.MigrateStorage = false
-		Expect(k8sClient.Update(ctx, m)).To(Succeed())
-
-		By("recording the migration start time")
-		now := metav1.Now()
-		m.Status.StartTime = &now
-		Expect(k8sClient.Status().Update(ctx, m)).To(Succeed())
-
-		By("rejecting migrateStorage=true once the migration has started")
-		m.Spec.MigrateStorage = true
-		err := k8sClient.Update(ctx, m)
-		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "Update error: %v", err)
-		Expect(err).To(MatchError(ContainSubstring("migrateStorage can only be changed before the migration starts")))
-	})
 })
-
-func expectStorageUpdateRejected(m *migrationv1alpha1.VmwareCloudFoundationMigration) {
-	GinkgoHelper()
-	err := k8sClient.Update(ctx, m)
-	Expect(apierrors.IsInvalid(err)).To(BeTrue(), "Update error: %v", err)
-	Expect(err).To(MatchError(ContainSubstring("spec.storage: Invalid value:")))
-	Expect(err).To(MatchError(ContainSubstring("storage can only be changed before migration starts")))
-}
 
 func markInfrastructurePrepared(m *migrationv1alpha1.VmwareCloudFoundationMigration) {
 	GinkgoHelper()

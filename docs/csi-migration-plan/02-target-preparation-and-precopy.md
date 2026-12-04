@@ -2,9 +2,9 @@
 
 **Status: proposed.** With `spec.migrateStorage: true`, the controller today
 requires successful `Planning`, then refreshes namespace storage plans in
-`Running` and stops at `StorageExecutionUnsupported` when they have no
-blockers. This plan covers the node replacement workflow
-from target worker preparation through
+`Running`. When they have no blockers, it records the storage workflow choice
+and stops at `StorageExecutionUnsupported`. For migrations that provision
+replacement nodes, this plan covers target worker preparation through
 `StorageWorkloadMigration.status.phase: AwaitingQuiesce` in each planned
 namespace. At that handoff, every volume has a verified target and either a
 completed seed copy or a recorded reason to skip it. **The original PVC is
@@ -21,13 +21,16 @@ distinguishes existing pieces from proposed work.
 
 Use the live [Phase 01 inventory](01-planning-phase.md#plan-freshness) and keep
 discovering source volumes during `Running`. Before making infrastructure
-changes, persist `status.startTime` and the choice of the storage workflow.
+changes, persist `status.startTime` and `status.storageMigrationSelected`
+together.
 Verify that the migration UID, spec, and `Running` state are still current
 and that deletion has not started.
 
-Keep the existing `StorageExecutionUnsupported` guard until this path
-and its stop below are both ready. Migrations that never entered storage
-execution keep the compute-only behavior when `migrateStorage` is false.
+Keep the existing `StorageExecutionUnsupported` guard until target preparation,
+precopy, and the stop at `AwaitingQuiesce` are ready. A migration that has never
+recorded the storage choice keeps its compute-only behavior when `migrateStorage`
+is false. Selecting cross-vCenter vMotion and enabling storage migration together
+is unsupported.
 
 ## 2. Create target capacity without retiring source workers
 
@@ -40,9 +43,10 @@ entering either continuation.
 
 After restart, the recorded workflow selects the storage path **before**
 selecting the compute workflow (including VMotion) or skipping steps based
-on completed conditions. Clearing `migrateStorage`, changing the engine,
-an existing `WorkloadMigrated=True`, or an already-updated CPMS cannot send
-a running storage migration down the compute path.
+on completed conditions. Clearing `migrateStorage` or switching to vMotion
+blocks further progress and preserves the recorded storage choice. An existing
+`WorkloadMigrated=True` or an already-updated CPMS cannot send a running
+storage migration down the compute path.
 
 1. After recording the start, run `DestinationInitialized` and
    `MultiSiteConfigured`; both vCenters must remain available to CSI.
@@ -300,7 +304,7 @@ for an unrecoverable conflict.
 
 - [x] On the existing compute path, create mapped target MachineSets and
   wait for worker Machines and Nodes in `ensureWorkloadMigrated`.
-- [ ] Record storage workflow choice with `startTime` and dispatch storage
+- [x] Record storage workflow choice with `startTime` and dispatch storage
   before the compute path. Test that a concurrent spec change rejects
   the commit. Test restart right after the commit, cleared opt-in, changed
   engine, stale `WorkloadMigrated=True`, already-updated CPMS, empty
