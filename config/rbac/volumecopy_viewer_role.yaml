@@ -1,0 +1,17 @@
+# Allows users to monitor VolumeCopy progress in namespaces where this role is bound.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  labels:
+    app.kubernetes.io/name: vcf-migration-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: volumecopy-viewer-role
+rules:
+- apiGroups:
+  - migration.openshift.io
+  resources:
+  - volumecopies
+  verbs:
+  - get
+  - list
+  - watch

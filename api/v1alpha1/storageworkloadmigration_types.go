@@ -22,16 +22,23 @@ import (
 )
 
 // StorageWorkloadMigrationPhase identifies a namespace storage migration phase.
-// Only Planning is implemented; later phases are added with execution support.
-// +kubebuilder:validation:Enum=Planning
+// +kubebuilder:validation:Enum=Planning;PreparingTargets;PreCopying;AwaitingQuiesce;Failed
 type StorageWorkloadMigrationPhase string
 
 const (
 	// StorageWorkloadMigrationPhasePlanning indicates inventory and target resolution are in progress.
 	StorageWorkloadMigrationPhasePlanning StorageWorkloadMigrationPhase = "Planning"
+	// StorageWorkloadMigrationPhasePreparingTargets indicates target volumes are being provisioned and verified.
+	StorageWorkloadMigrationPhasePreparingTargets StorageWorkloadMigrationPhase = "PreparingTargets"
+	// StorageWorkloadMigrationPhasePreCopying indicates online seed copies are in progress.
+	StorageWorkloadMigrationPhasePreCopying StorageWorkloadMigrationPhase = "PreCopying"
+	// StorageWorkloadMigrationPhaseAwaitingQuiesce indicates targets are verified and seed copies have succeeded or been skipped.
+	StorageWorkloadMigrationPhaseAwaitingQuiesce StorageWorkloadMigrationPhase = "AwaitingQuiesce"
+	// StorageWorkloadMigrationPhaseFailed indicates an unrecoverable conflict.
+	StorageWorkloadMigrationPhaseFailed StorageWorkloadMigrationPhase = "Failed"
 )
 
-// MigrationObjectReference records the name and identity of an inventoried object.
+// MigrationObjectReference records the name and UID of a Kubernetes object.
 type MigrationObjectReference struct {
 	// Name is the object name.
 	// +required

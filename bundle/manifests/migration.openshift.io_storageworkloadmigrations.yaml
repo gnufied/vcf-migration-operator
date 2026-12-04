@@ -187,6 +187,10 @@ spec:
                 description: Phase identifies the current lifecycle phase.
                 enum:
                 - Planning
+                - PreparingTargets
+                - PreCopying
+                - AwaitingQuiesce
+                - Failed
                 type: string
               volumes:
                 description: Volumes records source identities and resolved destinations.

@@ -39,6 +39,11 @@ spec:
       kind: VmwareCloudFoundationMigration
       name: vmwarecloudfoundationmigrations.migration.openshift.io
       version: v1alpha1
+    - description: VolumeCopy tracks the target and copy progress for one PVC.
+      displayName: Volume Copy
+      kind: VolumeCopy
+      name: volumecopies.migration.openshift.io
+      version: v1alpha1
   description: |-
     The VCF Migration Operator orchestrates migration of an existing OpenShift
     Container Platform cluster between VMware vCenter environments. It provides
