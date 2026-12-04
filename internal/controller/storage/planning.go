@@ -64,6 +64,8 @@ type credentials struct {
 // +kubebuilder:rbac:groups=batch,resources=jobs;cronjobs,verbs=get
 // +kubebuilder:rbac:groups=migration.openshift.io,resources=storageworkloadmigrations,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups=migration.openshift.io,resources=storageworkloadmigrations/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=migration.openshift.io,resources=volumecopies,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups=migration.openshift.io,resources=volumecopies/status,verbs=update;patch
 
 // BlockUnsupportedStorageMigration keeps the guard at the execution boundary
 // until the complete storage workflow is implemented, preserving valid plans.

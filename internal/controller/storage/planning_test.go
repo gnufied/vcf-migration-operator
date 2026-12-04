@@ -225,8 +225,7 @@ func TestStaleStoragePlans(t *testing.T) {
 	if err := s.Client.Get(context.Background(), key, swm); err != nil {
 		t.Fatal(err)
 	}
-	// Simulate an execution phase that is not yet part of the API.
-	swm.Status.Phase = migrationv1alpha1.StorageWorkloadMigrationPhase("PreparingTargets")
+	swm.Status.Phase = migrationv1alpha1.StorageWorkloadMigrationPhasePreparingTargets
 	if err := s.Client.Status().Update(context.Background(), swm); err != nil {
 		t.Fatal(err)
 	}

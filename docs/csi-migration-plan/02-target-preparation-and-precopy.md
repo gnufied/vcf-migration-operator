@@ -90,9 +90,9 @@ already has `migrateStorage`, `failureDomainMappings`,
 or `Rsync`). Reuse these inputs. Changes in `Running` must not redirect an
 in-flight copy.
 
-- **SWM (namespace progress).** The [current SWM](../../api/v1alpha1/storageworkloadmigration_types.go)
-  accepts only `Planning` and has no `spec.actions`. Extend `status.phase`
-  with `PreparingTargets`, `PreCopying`, `AwaitingQuiesce`, and `Failed`.
+- **SWM (namespace progress).** The [SWM API](../../api/v1alpha1/storageworkloadmigration_types.go)
+  accepts `Planning`, `PreparingTargets`, `PreCopying`, `AwaitingQuiesce`,
+  and `Failed` in `status.phase` and has no `spec.actions`.
   Keep the existing `status.conditions` for reasons and retries; do not
   introduce a second phase field pending the enhancement's
   API review. Use the target class and concrete method from the validated
@@ -318,7 +318,7 @@ for an unrecoverable conflict.
 
 - [x] Expose the storage opt-in, strategy and class mappings on VCFM, and
   namespace inventory plus an immutable migration reference on SWM.
-- [ ] Extend SWM status; add and register the VolumeCopy API,
+- [x] Extend SWM status; add and register the VolumeCopy API,
   scheme, generated manifests, status subresource and least-privilege roles.
 - [ ] Wire watches, verify parent and SWM identities, and aggregate
   copy status. Use envtest for immutable specs, status updates, namespace
