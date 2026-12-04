@@ -169,6 +169,22 @@ rules:
   verbs:
   - update
 - apiGroups:
+  - migration.openshift.io
+  resources:
+  - volumecopies
+  verbs:
+  - create
+  - get
+  - list
+  - watch
+- apiGroups:
+  - migration.openshift.io
+  resources:
+  - volumecopies/status
+  verbs:
+  - patch
+  - update
+- apiGroups:
   - networking.k8s.io
   resources:
   - networkpolicies

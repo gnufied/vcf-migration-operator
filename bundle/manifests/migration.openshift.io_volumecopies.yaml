@@ -1,0 +1,666 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.21.0
+  creationTimestamp: null
+  name: volumecopies.migration.openshift.io
+spec:
+  group: migration.openshift.io
+  names:
+    categories:
+    - migration
+    kind: VolumeCopy
+    listKind: VolumeCopyList
+    plural: volumecopies
+    singular: volumecopy
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.sourcePVC.name
+      name: Source PVC
+      type: string
+    - jsonPath: .spec.method
+      name: Method
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: VolumeCopy tracks the target and copy progress for one PVC.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: Spec identifies the source volume and planned target.
+            properties:
+              method:
+                description: Method is the concrete mover resolved by planning.
+                enum:
+                - Rsync
+                type: string
+              sourcePV:
+                description: SourcePV identifies the planned source PV and its backend
+                  volume.
+                properties:
+                  name:
+                    description: Name is the source PV name.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                  uid:
+                    description: UID is the source PV identity.
+                    maxLength: 128
+                    minLength: 1
+                    type: string
+                  volumeHandle:
+                    description: |-
+                      VolumeHandle identifies the source CSI volume. It is omitted when the
+                      PV has no CSI or in-tree vSphere source, and the volume is blocked with
+                      SourceVolumeHandleMissing.
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                - uid
+                type: object
+                x-kubernetes-validations:
+                - message: sourcePV must have a volume handle
+                  rule: has(self.volumeHandle)
+              sourcePVC:
+                description: SourcePVC identifies the planned source PVC in the same
+                  namespace.
+                properties:
+                  name:
+                    description: Name is the object name.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                  uid:
+                    description: UID is the identity of the object; same-name replacements
+                      must not be adopted.
+                    maxLength: 128
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                - uid
+                type: object
+              storageWorkloadMigrationRef:
+                description: StorageWorkloadMigrationRef identifies the namespace
+                  plan in the same namespace.
+                properties:
+                  name:
+                    description: Name is the object name.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                  uid:
+                    description: UID is the identity of the object; same-name replacements
+                      must not be adopted.
+                    maxLength: 128
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                - uid
+                type: object
+              targetFailureDomain:
+                description: TargetFailureDomain is the target failure domain resolved
+                  by planning.
+                maxLength: 256
+                minLength: 1
+                type: string
+              targetStorageClassName:
+                description: TargetStorageClassName is the target StorageClass resolved
+                  by planning.
+                maxLength: 253
+                minLength: 1
+                type: string
+            required:
+            - method
+            - sourcePV
+            - sourcePVC
+            - storageWorkloadMigrationRef
+            - targetFailureDomain
+            - targetStorageClassName
+            type: object
+            x-kubernetes-validations:
+            - message: spec is immutable
+              rule: self == oldSelf
+          status:
+            description: Status contains operator-owned target and copy progress.
+            properties:
+              conditions:
+                description: Conditions reports target readiness and the seed copy
+                  result.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              rsync:
+                description: Rsync contains progress for the Rsync mover.
+                properties:
+                  lastSuccessfulExec:
+                    description: LastSuccessfulExec preserves the most recent successful
+                      rsync execution across retries.
+                    properties:
+                      authSecret:
+                        description: AuthSecret identifies the Secret created for
+                          this pass without storing credentials in status.
+                        properties:
+                          name:
+                            description: Name is the object name.
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                          uid:
+                            description: UID is the identity of the object; same-name
+                              replacements must not be adopted.
+                            maxLength: 128
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        - uid
+                        type: object
+                      id:
+                        description: ID identifies this pass within the VolumeCopy.
+                        maxLength: 128
+                        minLength: 1
+                        type: string
+                      receiverPod:
+                        description: ReceiverPod identifies the receiver Pod created
+                          for this pass.
+                        properties:
+                          name:
+                            description: Name is the object name.
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                          uid:
+                            description: UID is the identity of the object; same-name
+                              replacements must not be adopted.
+                            maxLength: 128
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        - uid
+                        type: object
+                      senderPod:
+                        description: SenderPod identifies the sender Pod created for
+                          this pass.
+                        properties:
+                          name:
+                            description: Name is the object name.
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                          uid:
+                            description: UID is the identity of the object; same-name
+                              replacements must not be adopted.
+                            maxLength: 128
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        - uid
+                        type: object
+                      service:
+                        description: Service identifies the transfer Service created
+                          for this pass.
+                        properties:
+                          name:
+                            description: Name is the object name.
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                          uid:
+                            description: UID is the identity of the object; same-name
+                              replacements must not be adopted.
+                            maxLength: 128
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        - uid
+                        type: object
+                      state:
+                        description: State is the recorded disposition. Conditions
+                          explain failures and skips.
+                        enum:
+                        - Pending
+                        - Running
+                        - Succeeded
+                        - Skipped
+                        - Failed
+                        type: string
+                      target:
+                        description: Target is the verified target recorded for this
+                          pass.
+                        properties:
+                          placement:
+                            description: Placement records where the target was verified.
+                            properties:
+                              datastore:
+                                description: Datastore is the datastore where the
+                                  target volume was verified.
+                                maxLength: 2048
+                                minLength: 1
+                                type: string
+                              failureDomain:
+                                description: FailureDomain is the observed target
+                                  failure domain.
+                                maxLength: 256
+                                minLength: 1
+                                type: string
+                              server:
+                                description: Server is the vCenter where the target
+                                  volume was verified.
+                                maxLength: 255
+                                minLength: 1
+                                type: string
+                            required:
+                            - datastore
+                            - failureDomain
+                            - server
+                            type: object
+                          pv:
+                            description: PV identifies the bound target volume.
+                            properties:
+                              name:
+                                description: Name is the object name.
+                                maxLength: 253
+                                minLength: 1
+                                type: string
+                              uid:
+                                description: UID is the identity of the object; same-name
+                                  replacements must not be adopted.
+                                maxLength: 128
+                                minLength: 1
+                                type: string
+                            required:
+                            - name
+                            - uid
+                            type: object
+                          pvc:
+                            description: PVC identifies the target claim in the same
+                              namespace as the copy.
+                            properties:
+                              name:
+                                description: Name is the object name.
+                                maxLength: 253
+                                minLength: 1
+                                type: string
+                              uid:
+                                description: UID is the identity of the object; same-name
+                                  replacements must not be adopted.
+                                maxLength: 128
+                                minLength: 1
+                                type: string
+                            required:
+                            - name
+                            - uid
+                            type: object
+                          volumeHandle:
+                            description: VolumeHandle is the verified CSI handle of
+                              the bound target volume.
+                            minLength: 1
+                            type: string
+                        required:
+                        - placement
+                        - pv
+                        - pvc
+                        - volumeHandle
+                        type: object
+                    required:
+                    - id
+                    - state
+                    - target
+                    type: object
+                    x-kubernetes-validations:
+                    - message: lastSuccessfulExec must have succeeded
+                      rule: self.state == 'Succeeded'
+                  rsyncExec:
+                    description: RsyncExec records the current or most recent rsync
+                      pass, including an intentional skip.
+                    properties:
+                      authSecret:
+                        description: AuthSecret identifies the Secret created for
+                          this pass without storing credentials in status.
+                        properties:
+                          name:
+                            description: Name is the object name.
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                          uid:
+                            description: UID is the identity of the object; same-name
+                              replacements must not be adopted.
+                            maxLength: 128
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        - uid
+                        type: object
+                      id:
+                        description: ID identifies this pass within the VolumeCopy.
+                        maxLength: 128
+                        minLength: 1
+                        type: string
+                      receiverPod:
+                        description: ReceiverPod identifies the receiver Pod created
+                          for this pass.
+                        properties:
+                          name:
+                            description: Name is the object name.
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                          uid:
+                            description: UID is the identity of the object; same-name
+                              replacements must not be adopted.
+                            maxLength: 128
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        - uid
+                        type: object
+                      senderPod:
+                        description: SenderPod identifies the sender Pod created for
+                          this pass.
+                        properties:
+                          name:
+                            description: Name is the object name.
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                          uid:
+                            description: UID is the identity of the object; same-name
+                              replacements must not be adopted.
+                            maxLength: 128
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        - uid
+                        type: object
+                      service:
+                        description: Service identifies the transfer Service created
+                          for this pass.
+                        properties:
+                          name:
+                            description: Name is the object name.
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                          uid:
+                            description: UID is the identity of the object; same-name
+                              replacements must not be adopted.
+                            maxLength: 128
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        - uid
+                        type: object
+                      state:
+                        description: State is the recorded disposition. Conditions
+                          explain failures and skips.
+                        enum:
+                        - Pending
+                        - Running
+                        - Succeeded
+                        - Skipped
+                        - Failed
+                        type: string
+                      target:
+                        description: Target is the verified target recorded for this
+                          pass.
+                        properties:
+                          placement:
+                            description: Placement records where the target was verified.
+                            properties:
+                              datastore:
+                                description: Datastore is the datastore where the
+                                  target volume was verified.
+                                maxLength: 2048
+                                minLength: 1
+                                type: string
+                              failureDomain:
+                                description: FailureDomain is the observed target
+                                  failure domain.
+                                maxLength: 256
+                                minLength: 1
+                                type: string
+                              server:
+                                description: Server is the vCenter where the target
+                                  volume was verified.
+                                maxLength: 255
+                                minLength: 1
+                                type: string
+                            required:
+                            - datastore
+                            - failureDomain
+                            - server
+                            type: object
+                          pv:
+                            description: PV identifies the bound target volume.
+                            properties:
+                              name:
+                                description: Name is the object name.
+                                maxLength: 253
+                                minLength: 1
+                                type: string
+                              uid:
+                                description: UID is the identity of the object; same-name
+                                  replacements must not be adopted.
+                                maxLength: 128
+                                minLength: 1
+                                type: string
+                            required:
+                            - name
+                            - uid
+                            type: object
+                          pvc:
+                            description: PVC identifies the target claim in the same
+                              namespace as the copy.
+                            properties:
+                              name:
+                                description: Name is the object name.
+                                maxLength: 253
+                                minLength: 1
+                                type: string
+                              uid:
+                                description: UID is the identity of the object; same-name
+                                  replacements must not be adopted.
+                                maxLength: 128
+                                minLength: 1
+                                type: string
+                            required:
+                            - name
+                            - uid
+                            type: object
+                          volumeHandle:
+                            description: VolumeHandle is the verified CSI handle of
+                              the bound target volume.
+                            minLength: 1
+                            type: string
+                        required:
+                        - placement
+                        - pv
+                        - pvc
+                        - volumeHandle
+                        type: object
+                    required:
+                    - id
+                    - state
+                    - target
+                    type: object
+                type: object
+              target:
+                description: Target records the verified target volume once its binding
+                  and placement have been checked.
+                properties:
+                  placement:
+                    description: Placement records where the target was verified.
+                    properties:
+                      datastore:
+                        description: Datastore is the datastore where the target volume
+                          was verified.
+                        maxLength: 2048
+                        minLength: 1
+                        type: string
+                      failureDomain:
+                        description: FailureDomain is the observed target failure
+                          domain.
+                        maxLength: 256
+                        minLength: 1
+                        type: string
+                      server:
+                        description: Server is the vCenter where the target volume
+                          was verified.
+                        maxLength: 255
+                        minLength: 1
+                        type: string
+                    required:
+                    - datastore
+                    - failureDomain
+                    - server
+                    type: object
+                  pv:
+                    description: PV identifies the bound target volume.
+                    properties:
+                      name:
+                        description: Name is the object name.
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                      uid:
+                        description: UID is the identity of the object; same-name
+                          replacements must not be adopted.
+                        maxLength: 128
+                        minLength: 1
+                        type: string
+                    required:
+                    - name
+                    - uid
+                    type: object
+                  pvc:
+                    description: PVC identifies the target claim in the same namespace
+                      as the copy.
+                    properties:
+                      name:
+                        description: Name is the object name.
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                      uid:
+                        description: UID is the identity of the object; same-name
+                          replacements must not be adopted.
+                        maxLength: 128
+                        minLength: 1
+                        type: string
+                    required:
+                    - name
+                    - uid
+                    type: object
+                  volumeHandle:
+                    description: VolumeHandle is the verified CSI handle of the bound
+                      target volume.
+                    minLength: 1
+                    type: string
+                required:
+                - placement
+                - pv
+                - pvc
+                - volumeHandle
+                type: object
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+status:
+  acceptedNames:
+    kind: ""
+    plural: ""
+  conditions: null
+  storedVersions: null

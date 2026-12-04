@@ -22,4 +22,11 @@ func TestAddToScheme(t *testing.T) {
 	if !scheme.Recognizes(migrationList) {
 		t.Errorf("scheme does not recognize %v", migrationList)
 	}
+
+	for _, kind := range []string{"VolumeCopy", "VolumeCopyList"} {
+		gvk := GroupVersion.WithKind(kind)
+		if !scheme.Recognizes(gvk) {
+			t.Errorf("scheme does not recognize %v", gvk)
+		}
+	}
 }
