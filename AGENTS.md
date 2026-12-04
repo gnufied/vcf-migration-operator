@@ -2,6 +2,10 @@
 
 Kubernetes operator (Go / Kubebuilder v4) for orchestrating OpenShift cluster migration between VMware vCenters. Operator uses controller-runtime, govmomi, OpenShift client-go, and Ginkgo/Gomega for tests.
 
+## Describing Workflows
+
+Describe workflows by their steps and the conditions that let them proceed. Avoid inventing names for workflows, phases, or states. Use shorthand only after you and the user have agreed on its meaning. When citing an API value or code identifier, explain what it means in the flow. For example, say “while `status.startTime` is unset” rather than “pre-start.”
+
 ## Build / Lint / Test Commands
 
 ### Operator
