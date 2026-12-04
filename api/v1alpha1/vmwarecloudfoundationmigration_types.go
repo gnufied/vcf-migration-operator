@@ -380,6 +380,11 @@ type VmwareCloudFoundationMigrationStatus struct {
 	// +optional
 	StartTime *metav1.Time `json:"startTime,omitempty"`
 
+	// storageMigrationSelected records that the operator selected the storage
+	// workflow when it set startTime. Later spec edits do not change that choice.
+	// +optional
+	StorageMigrationSelected bool `json:"storageMigrationSelected,omitempty"`
+
 	// lastUpdateTime is when the migration status was last updated.
 	// +optional
 	LastUpdateTime *metav1.Time `json:"lastUpdateTime,omitempty"`
