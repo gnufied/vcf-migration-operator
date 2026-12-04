@@ -3,11 +3,13 @@ package controller
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
 	configv1 "github.com/openshift/api/config/v1"
 	configfake "github.com/openshift/client-go/config/clientset/versioned/fake"
+	machinefake "github.com/openshift/client-go/machine/clientset/versioned/fake"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -325,8 +327,8 @@ func TestRunningBlockedPlan(t *testing.T) {
 	unblocked := reconcilePlan(t, r, m)
 	requirePlanCondition(t, unblocked, migrationv1alpha1.ConditionStoragePlanned, migrationv1alpha1.ReasonCompleted, metav1.ConditionTrue)
 	requirePlanCondition(t, unblocked, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonStorageExecutionUnsupported, metav1.ConditionFalse)
-	if unblocked.Status.StartTime != nil {
-		t.Fatal("unblocked Running migration crossed the execution guard")
+	if unblocked.Status.StartTime == nil || !unblocked.Status.StorageMigrationSelected {
+		t.Fatal("unblocked Running migration did not record the storage workflow")
 	}
 }
 
@@ -430,8 +432,11 @@ func TestRunningStorageExecutionUnsupported(t *testing.T) {
 			}
 			requirePlanCondition(t, m, migrationv1alpha1.ConditionStoragePlanned, migrationv1alpha1.ReasonCompleted, metav1.ConditionTrue)
 			requirePlanCondition(t, m, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonStorageExecutionUnsupported, metav1.ConditionFalse)
-			if m.Status.StartTime != nil {
-				t.Fatal("unsupported storage execution persisted StartTime")
+			if m.Status.StartTime == nil || !m.Status.StorageMigrationSelected {
+				t.Fatal("storage workflow choice and StartTime were not persisted")
+			}
+			if tt.withoutVolume && len(listStoragePlans(t, r)) != 0 {
+				t.Fatal("empty inventory created namespace storage plans")
 			}
 			for _, condition := range conditionOrder {
 				if isPlanningCondition(condition) || condition == migrationv1alpha1.ConditionReady {
@@ -456,6 +461,150 @@ func TestRunningStorageExecutionUnsupported(t *testing.T) {
 	}
 }
 
+func TestRecordedStorageWorkflowNeverEntersCompute(t *testing.T) {
+	for _, tt := range []struct {
+		name               string
+		clearOptIn         bool
+		selectVMotion      bool
+		workloadMigrated   bool
+		cpmsUpdated        bool
+		allAwaitingQuiesce bool
+	}{
+		{name: "restart immediately after recording start"},
+		{name: "storage opt-in cleared", clearOptIn: true},
+		{name: "vMotion selected", selectVMotion: true},
+		{name: "storage opt-in cleared and vMotion selected", clearOptIn: true, selectVMotion: true},
+		{name: "WorkloadMigrated already true", workloadMigrated: true},
+		{name: "CPMS already points to destination", cpmsUpdated: true},
+		{name: "all namespaces awaiting quiesce", allAwaitingQuiesce: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			r, m := planningFixture(t)
+			if tt.clearOptIn {
+				// Clearing the opt-in is allowed when there is no spec.storage
+				// that would also have to be removed after start.
+				m.Spec.Storage = nil
+				if err := r.Update(ctx, m); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.allAwaitingQuiesce {
+				addPlannedVolume(t, r, "another-app")
+			}
+			m = reconcilePlan(t, r, m)
+			m.Spec.State = migrationv1alpha1.MigrationStateRunning
+			if err := r.Update(ctx, m); err != nil {
+				t.Fatal(err)
+			}
+			started := reconcilePlan(t, r, m)
+			if started.Status.StartTime == nil || !started.Status.StorageMigrationSelected {
+				t.Fatal("storage workflow choice and StartTime were not persisted")
+			}
+			if tt.clearOptIn || tt.selectVMotion {
+				if tt.clearOptIn {
+					started.Spec.MigrateStorage = false
+				}
+				if tt.selectVMotion {
+					started.Spec.NodeMigration = newVMotionPlanMigration().Spec.NodeMigration
+				}
+				started.Generation++
+				if err := r.Update(ctx, started); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.workloadMigrated || tt.cpmsUpdated {
+				for _, condition := range []string{migrationv1alpha1.ConditionDestinationInitialized, migrationv1alpha1.ConditionMultiSiteConfigured} {
+					util.SetCondition(started, condition, metav1.ConditionTrue, migrationv1alpha1.ReasonCompleted, "done")
+				}
+				if tt.workloadMigrated {
+					util.SetCondition(started, migrationv1alpha1.ConditionWorkloadMigrated, metav1.ConditionTrue, migrationv1alpha1.ReasonCompleted, "done")
+				}
+				if err := r.Status().Update(ctx, started); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.allAwaitingQuiesce {
+				for _, swm := range listStoragePlans(t, r) {
+					swm.Status.Phase = migrationv1alpha1.StorageWorkloadMigrationPhaseAwaitingQuiesce
+					if err := r.Status().Update(ctx, &swm); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			machineClient := machinefake.NewClientset()
+			if tt.cpmsUpdated {
+				machineClient = machinefake.NewClientset(newCPMSUpdatedForRollout([]string{"target"}, true))
+			}
+			restarted := &VmwareCloudFoundationMigrationReconciler{
+				Client: r.Client, Scheme: r.Scheme, KubeClient: r.KubeClient, ConfigClient: r.ConfigClient,
+				DynamicClient: r.DynamicClient, MachineClient: machineClient, Recorder: events.NewFakeRecorder(100),
+			}
+			restarted.StorageController = newFixtureStorageController(restarted, &fakeTargetReader{freeSpace: 1 << 50})
+			got := reconcilePlan(t, restarted, started)
+			requireStorageWorkflowStillBlocked(t, started, got, machineClient.Actions())
+			if tt.selectVMotion {
+				ready := apimeta.FindStatusCondition(got.Status.Conditions, migrationv1alpha1.ConditionReady)
+				if !strings.Contains(ready.Message, "Cannot switch to cross-vCenter vMotion") {
+					t.Fatalf("missing vMotion rejection in Ready message: %s", ready.Message)
+				}
+			}
+			plans := listStoragePlans(t, restarted)
+			if tt.allAwaitingQuiesce {
+				if len(plans) != 2 {
+					t.Fatalf("found %d storage plans after restart, want 2", len(plans))
+				}
+				for _, swm := range plans {
+					if swm.Status.Phase != migrationv1alpha1.StorageWorkloadMigrationPhaseAwaitingQuiesce {
+						t.Fatalf("namespace %s regressed to %s", swm.Namespace, swm.Status.Phase)
+					}
+				}
+			} else if len(plans) != 1 {
+				t.Fatalf("found %d storage plans after restart, want 1", len(plans))
+			}
+		})
+	}
+}
+
+func requireStorageWorkflowStillBlocked(t *testing.T, started, got *migrationv1alpha1.VmwareCloudFoundationMigration, machineActions []k8stesting.Action) {
+	t.Helper()
+	requirePlanCondition(t, got, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonStorageExecutionUnsupported, metav1.ConditionFalse)
+	if !got.Status.StorageMigrationSelected || !got.Status.StartTime.Equal(started.Status.StartTime) {
+		t.Fatal("restart changed the recorded storage workflow or StartTime")
+	}
+	if got.Status.NodeMigration != nil || got.Status.CompletionTime != nil || len(machineActions) != 0 {
+		t.Fatalf("storage migration entered compute continuation: status=%+v machine actions=%v", got.Status, machineActions)
+	}
+	for _, condition := range []string{migrationv1alpha1.ConditionDestinationInitialized, migrationv1alpha1.ConditionMultiSiteConfigured, migrationv1alpha1.ConditionWorkloadMigrated, migrationv1alpha1.ConditionSourceCleaned} {
+		want := apimeta.FindStatusCondition(started.Status.Conditions, condition)
+		if current := apimeta.FindStatusCondition(got.Status.Conditions, condition); !reflect.DeepEqual(current, want) {
+			t.Fatalf("compute condition %s changed: got %+v, want %+v", condition, current, want)
+		}
+	}
+}
+
+func TestVMotionWithStorageMigrationIsUnsupported(t *testing.T) {
+	for _, state := range []migrationv1alpha1.MigrationState{migrationv1alpha1.MigrationStatePlanning, migrationv1alpha1.MigrationStateRunning} {
+		t.Run(string(state), func(t *testing.T) {
+			r, m := planningFixture(t)
+			m.Spec.State = state
+			m.Spec.NodeMigration = newVMotionPlanMigration().Spec.NodeMigration
+			if err := r.Update(context.Background(), m); err != nil {
+				t.Fatal(err)
+			}
+			got := reconcilePlan(t, r, m)
+			requirePlanCondition(t, got, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonStorageExecutionUnsupported, metav1.ConditionFalse)
+			ready := apimeta.FindStatusCondition(got.Status.Conditions, migrationv1alpha1.ConditionReady)
+			if !strings.Contains(ready.Message, "cross-vCenter vMotion") {
+				t.Fatalf("missing vMotion incompatibility in Ready message: %s", ready.Message)
+			}
+			if got.Status.StartTime != nil || got.Status.StorageMigrationSelected || got.Status.NodeMigration != nil || len(listStoragePlans(t, r)) != 0 {
+				t.Fatal("incompatible storage and vMotion selection entered a migration workflow")
+			}
+		})
+	}
+}
+
 func TestRunningPersistsStartBeforeDisruption(t *testing.T) {
 	r, m := planningFixture(t)
 	m.Spec.State = migrationv1alpha1.MigrationStateRunning
@@ -474,6 +623,9 @@ func TestRunningPersistsStartBeforeDisruption(t *testing.T) {
 	}
 	if m.Status.StartTime == nil {
 		t.Fatal("disruptive handler ran without persisting StartTime")
+	}
+	if m.Status.StorageMigrationSelected {
+		t.Fatal("compute-only migration recorded the storage workflow")
 	}
 	requirePlanCondition(t, m, migrationv1alpha1.ConditionStoragePlanned, migrationv1alpha1.ReasonNotConfigured, metav1.ConditionTrue)
 }
@@ -499,26 +651,43 @@ func TestStatusRejectsStalePlanDowngrade(t *testing.T) {
 }
 
 func TestStatusRejectsStartingWithChangedSpec(t *testing.T) {
+	ctx := context.Background()
 	r, m := planningFixture(t)
 	m = reconcilePlan(t, r, m)
-	base := *m.Status.DeepCopy()
-	stale := m.DeepCopy()
-	stale.Spec.State = migrationv1alpha1.MigrationStateRunning
-	m.Spec.State = migrationv1alpha1.MigrationStatePaused
-	m.Generation++
-	if err := r.Update(context.Background(), m); err != nil {
+	m.Spec.State = migrationv1alpha1.MigrationStateRunning
+	if err := r.Update(ctx, m); err != nil {
 		t.Fatal(err)
 	}
-	now := metav1.Now()
-	stale.Status.StartTime = &now
-	if err := r.updateStatus(context.Background(), stale, base); err == nil {
-		t.Fatal("stale reconcile persisted StartTime")
+	changed := false
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, live client.Client, name string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if candidate, ok := obj.(*migrationv1alpha1.VmwareCloudFoundationMigration); ok && candidate.Status.StartTime != nil && !changed {
+				if !candidate.Status.StorageMigrationSelected {
+					t.Fatal("start status write did not include the storage workflow")
+				}
+				latest := &migrationv1alpha1.VmwareCloudFoundationMigration{}
+				if err := live.Get(ctx, client.ObjectKeyFromObject(m), latest); err != nil {
+					return err
+				}
+				latest.Spec.TargetVCenterCredentialsSecret.Name = "changed-credentials"
+				latest.Generation++
+				if err := live.Update(ctx, latest); err != nil {
+					return err
+				}
+				changed = true
+			}
+			return live.SubResource(name).Update(ctx, obj, opts...)
+		},
+	})
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(m)}); err == nil || !strings.Contains(err.Error(), "spec or execution permission changed") {
+		t.Fatalf("Reconcile after concurrent spec edit: %v", err)
 	}
-	if err := r.Get(context.Background(), client.ObjectKeyFromObject(m), m); err != nil {
+	if err := r.Get(ctx, client.ObjectKeyFromObject(m), m); err != nil {
 		t.Fatal(err)
 	}
-	if m.Status.StartTime != nil {
-		t.Fatal("stale reconcile started migration")
+	if !changed || m.Spec.TargetVCenterCredentialsSecret.Name != "changed-credentials" ||
+		m.Status.StartTime != nil || m.Status.StorageMigrationSelected {
+		t.Fatalf("concurrent spec edit did not reject the entire start update: spec=%+v status=%+v", m.Spec, m.Status)
 	}
 }
 

@@ -358,6 +358,20 @@ var _ = Describe("Migration transition validation", func() {
 			setState(m, MigrationStateRunning)
 		})
 
+		DescribeTable("rejects changing storage when either state is Running or Paused",
+			func(from, to MigrationState) {
+				m := newConfiguredMigration()
+				createInState(m, from)
+				m.Spec.State = to
+				m.Spec.Storage.DataMigrationStrategy = VolumeDataMigrationStrategyRsync
+				expectInvalid(k8sClient.Update(ctx, m), storageMessage)
+			},
+			Entry("Planning to Running", MigrationStatePlanning, MigrationStateRunning),
+			Entry("Running to Planning", MigrationStateRunning, MigrationStatePlanning),
+			Entry("Running to Paused", MigrationStateRunning, MigrationStatePaused),
+			Entry("Paused to Paused", MigrationStatePaused, MigrationStatePaused),
+		)
+
 		DescribeTable("returns an unstarted migration to Planning for a fresh plan",
 			func(state MigrationState) {
 				m := newConfiguredMigration()

@@ -47,8 +47,8 @@ type MigrationController interface {
 	// migration execution is implemented, reporting whether execution was blocked.
 	BlockUnsupportedStorageMigration() bool
 
-	// ShouldRefreshPlan reports whether storage planning should re-run before
-	// execution starts because inventory may have changed.
+	// ShouldRefreshPlan reports whether storage planning should re-run because
+	// inventory may have changed.
 	ShouldRefreshPlan() bool
 }
 

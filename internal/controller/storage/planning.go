@@ -71,7 +71,7 @@ type credentials struct {
 // until the complete storage workflow is implemented, preserving valid plans.
 func (s *StorageController) BlockUnsupportedStorageMigration() bool {
 	migration := s.migration
-	if !migration.Spec.MigrateStorage {
+	if !migration.Spec.MigrateStorage && !migration.Status.StorageMigrationSelected {
 		return false
 	}
 	message := "Storage migration execution is not implemented; only non-disruptive storage planning is available"
@@ -140,8 +140,7 @@ func getManagementState(ctx context.Context, dynamicClient dynamic.Interface, gv
 }
 
 // mapPVCToStoragePlanning enqueues the singleton migration for a PVC event
-// only while a storage plan is being refreshed: storage migration is enabled,
-// the migration is planning or running, and execution has not started.
+// only while a storage plan is being refreshed during Planning or Running.
 // The watch handler requires the event object, but only the singleton matters.
 func (s *StorageController) mapPVCToStoragePlanning(ctx context.Context, _ client.Object) []reconcile.Request {
 	key := types.NamespacedName{Name: migrationv1alpha1.SingletonName, Namespace: migrationv1alpha1.SingletonNamespace}
@@ -170,7 +169,7 @@ func shouldRefreshPlan(m *migrationv1alpha1.VmwareCloudFoundationMigration) bool
 	if !m.Spec.MigrateStorage {
 		return false
 	}
-	if m.Status.StartTime != nil {
+	if m.Status.StartTime != nil && !m.Status.StorageMigrationSelected {
 		return false
 	}
 	return m.Spec.State == migrationv1alpha1.MigrationStatePlanning || m.Spec.State == migrationv1alpha1.MigrationStateRunning
