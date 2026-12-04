@@ -310,13 +310,29 @@ for an unrecoverable conflict.
   engine, stale `WorkloadMigrated=True`, already-updated CPMS, empty
   inventory, and all SWMs waiting. None may reach compute continuation.
   Keep compute-only regression coverage.
-- [ ] Label and verify Nodes and MachineSet templates, including replacements.
-  Fence affected source workloads from ineligible target Nodes. Test live
-  readiness with cordoned Nodes, stale labels, missing CSI topology, and
-  a namespace selector that excludes every target.
-- [ ] Refresh live source inventory after start and revalidate each namespace
-  before precopy. Test that new namespaces or PVCs update SWMs, and that a
-  new namespace blocker stops source worker drain while other namespaces progress.
+- [ ] Extract shared target worker MachineSet creation and Machine/Node
+  readiness from `ensureWorkloadMigrated`. Keep CPMS updates and source
+  worker scale-down in the compute caller. Test that compute behavior is
+  unchanged and the storage guard still stops before infrastructure changes.
+- [ ] Run `DestinationInitialized` and `MultiSiteConfigured` on the storage
+  path after the storage choice is persisted. Verify that both vCenters
+  remain available to CSI.
+- [ ] Label and verify Nodes and MachineSet templates by vCenter. Establish
+  the scheduling fence before target workers can accept affected source
+  workloads, and verify it on replacement. Test conflicting site ownership
+  and workloads with broad tolerations.
+- [ ] Publish and recheck `TargetCapacityReady` for every planned target
+  failure domain. Test cordoned Nodes, stale labels, missing CSI topology,
+  and an unavailable provisioner. Check receiver scheduling separately;
+  test a namespace selector that excludes every target.
+- [x] Refresh source inventory during `Running` while SWMs are still in
+  `Planning`. Test discovery of new namespaces and PVCs and continued
+  namespace discovery after the storage choice is persisted.
+- [ ] Extend live refresh to SWMs that have left `Planning` without losing
+  copy checkpoints. Exclude only verified migration targets from source
+  discovery and revalidate each namespace before precopy. Test that a new
+  blocker pauses the affected namespace while others progress and that
+  source workers are not drained.
 
 ### APIs and reconcilers ([§3](#3-api-and-controller-ownership))
 
