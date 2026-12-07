@@ -34,9 +34,8 @@ does not qualify. A direct start reports `Ready=False` with reason
 - `Planning`: stops after the planning conditions without setting `startTime`.
 - `Running`: with storage enabled, refreshes the namespace SWMs. If there
   are no blockers, records `status.startTime` and `status.storageMigrationSelected`
-  and reports `Ready=False` with reason `StorageExecutionUnsupported`, even with
-  zero inventoried volumes. It makes no infrastructure changes. With storage
-  disabled, compute can proceed only if storage was never selected.
+  before starting [Phase 02 infrastructure setup](02-target-preparation-and-precopy.md).
+  With storage disabled, compute can proceed only if storage was never selected.
 - `Paused`: stops the workflow and reports `Ready=False`, reason `Paused`,
   for an in-progress migration. Resume by setting `Running`.
 
@@ -404,8 +403,8 @@ The planner does not list Namespace objects.
 
 ### State transitions and plan freshness ([§1](#1-state-semantics), [§2](#2-reconcile-loop))
 
-- [x] Publish the planning result before `DestinationInitialized`. In `Running`
-  with storage enabled, report `StorageExecutionUnsupported` even for an empty plan.
+- [x] Publish the planning result and persist the storage choice before
+  `DestinationInitialized`, including when the inventory is empty.
 - [x] Refresh pre-start inventory even for the same generation; guard status
   writes and the first `startTime` against stale results.
 - [x] Cover refresh, execution guards, and `startTime` ordering in

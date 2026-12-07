@@ -74,7 +74,10 @@ func (s *StorageController) BlockUnsupportedStorageMigration() bool {
 	if !migration.Spec.MigrateStorage && !migration.Status.StorageMigrationSelected {
 		return false
 	}
-	message := "Storage migration execution is not implemented; only non-disruptive storage planning is available"
+	message := "Storage migration cannot proceed to target worker preparation or volume operations in this build"
+	if migration.Status.StorageMigrationSelected && !migration.Spec.MigrateStorage {
+		message = "Cannot clear spec.migrateStorage after storage migration was selected; restore it to continue"
+	}
 	changed := util.SetCondition(migration, migrationv1alpha1.ConditionReady, metav1.ConditionFalse, migrationv1alpha1.ReasonStorageExecutionUnsupported, message)
 	if changed && s.Recorder != nil {
 		s.Recorder.Eventf(migration, nil, "Warning", migrationv1alpha1.ReasonStorageExecutionUnsupported, migrationv1alpha1.ConditionReady, "%s", message)

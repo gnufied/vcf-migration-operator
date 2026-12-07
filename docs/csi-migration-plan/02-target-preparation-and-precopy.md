@@ -1,10 +1,12 @@
 # 02: Target preparation and precopy
 
-**Status: proposed.** With `spec.migrateStorage: true`, the controller today
+**Status: partly implemented.** With `spec.migrateStorage: true`, the controller
 requires successful `Planning`, then refreshes namespace storage plans in
-`Running`. When they have no blockers, it records the storage workflow choice
-and stops at `StorageExecutionUnsupported`. For migrations that provision
-replacement nodes, this plan covers target worker preparation through
+`Running`. When they have no blockers, it records the storage workflow choice,
+initializes the destination and configures both vCenters. It checks the CSI
+Operator status, rendered driver configuration, and controller rollout, then
+stops at `StorageExecutionUnsupported` before creating target workers. For
+migrations that provision replacement nodes, this plan covers target worker preparation through
 `StorageWorkloadMigration.status.phase: AwaitingQuiesce` in each planned
 namespace. At that handoff, every volume has a verified target and either a
 completed seed copy or a recorded reason to skip it. **The original PVC is
@@ -26,8 +28,9 @@ together.
 Verify that the migration UID, spec, and `Running` state are still current
 and that deletion has not started.
 
-Keep the existing `StorageExecutionUnsupported` guard until target preparation,
-precopy, and the stop at `AwaitingQuiesce` are ready. A migration that has never
+Keep the `StorageExecutionUnsupported` guard before target worker preparation
+until target preparation, precopy, and the stop at `AwaitingQuiesce` are ready.
+A migration that has never
 recorded the storage choice keeps its compute-only behavior when `migrateStorage`
 is false. Selecting cross-vCenter vMotion and enabling storage migration together
 is unsupported.
@@ -310,13 +313,16 @@ for an unrecoverable conflict.
   engine, stale `WorkloadMigrated=True`, already-updated CPMS, empty
   inventory, and all SWMs waiting. None may reach compute continuation.
   Keep compute-only regression coverage.
-- [ ] Extract shared target worker MachineSet creation and Machine/Node
+- [x] Extract shared target worker MachineSet creation and Machine/Node
   readiness from `ensureWorkloadMigrated`. Keep CPMS updates and source
   worker scale-down in the compute caller. Test that compute behavior is
   unchanged and the storage guard still stops before infrastructure changes.
-- [ ] Run `DestinationInitialized` and `MultiSiteConfigured` on the storage
-  path after the storage choice is persisted. Verify that both vCenters
-  remain available to CSI.
+- [x] Run `DestinationInitialized` and `MultiSiteConfigured` on the storage
+  path after the storage choice is persisted. Report `StorageCSIReady` once
+  the CSI Operator is healthy and the CSI controller has rolled out a
+  configuration containing both vCenters. Recheck whenever the storage
+  workflow reaches this condition, even after it was `True`. Real-cluster
+  attach and remount tests remain in the precopy and handoff checklist.
 - [ ] Label and verify Nodes and MachineSet templates by vCenter. Establish
   the scheduling fence before target workers can accept affected source
   workloads, and verify it on replacement. Test conflicting site ownership

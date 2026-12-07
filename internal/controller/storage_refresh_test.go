@@ -88,7 +88,7 @@ func TestRunningRecoversFromTemporaryFailures(t *testing.T) {
 	reader.err = nil
 	recovered := reconcilePlan(t, r, m)
 	requirePlanCondition(t, recovered, migrationv1alpha1.ConditionStoragePlanned, migrationv1alpha1.ReasonCompleted, metav1.ConditionTrue)
-	requirePlanCondition(t, recovered, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonStorageExecutionUnsupported, metav1.ConditionFalse)
+	requirePlanCondition(t, recovered, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonProgressing, metav1.ConditionFalse)
 	if recovered.Status.StartTime == nil || !recovered.Status.StorageMigrationSelected {
 		t.Fatal("recovered migration did not record the storage workflow")
 	}
