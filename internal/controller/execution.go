@@ -26,6 +26,9 @@ func (r *VmwareCloudFoundationMigrationReconciler) stateContext(ctx context.Cont
 		if !latest.DeletionTimestamp.IsZero() || latest.UID != m.UID || latest.Generation != m.Generation || latest.Spec.State != state {
 			return errExecutionStopped
 		}
+		if m.Status.StorageMigrationSelected && (latest.Status.StartTime == nil || !latest.Status.StorageMigrationSelected || !latest.Spec.MigrateStorage) {
+			return errExecutionStopped
+		}
 		return nil
 	})
 }

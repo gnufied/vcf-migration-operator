@@ -9,7 +9,7 @@
 ## Spec
 
 - `state` (`MigrationState`, optional, default `Pending`): accepts `Pending`, `Planning`, `Running`, or `Paused`. `Planning` runs only the non-disruptive checks; the full migration workflow executes only when `Running`.
-- `migrateStorage` (`bool`, optional, default `false`): migrate vSphere CSI volumes along with compute nodes. When `false`, vSphere CSI persistent volumes block the migration during preflight. Only storage planning is implemented; when `true`, `Running` stops with `Ready=False`, reason `StorageExecutionUnsupported`, before any disruptive condition. It cannot be enabled once `status.startTime` is set; if a started migration somehow has it enabled, the reconciler still stops with `StorageExecutionUnsupported` instead of reporting completion.
+- `migrateStorage` (`bool`, optional, default `false`): migrate vSphere CSI volumes along with compute nodes. When `false`, vSphere CSI persistent volumes block the migration during preflight. When `true`, `Running` initializes the destination and configures both vCenters after planning passes, then stops with `Ready=False`, reason `StorageExecutionUnsupported`, before creating workers or moving volumes. It cannot be enabled once `status.startTime` is set; if a started compute migration somehow has it enabled, the reconciler still stops with `StorageExecutionUnsupported`.
 - `targetVCenterCredentialsSecret` (`SecretReference`, required): Secret with target vCenter credentials.
 - `failureDomains` (`[]VSpherePlatformFailureDomainSpec`, required, minimum one): target failure domains, using the OpenShift `configv1` type.
 - `failureDomainMappings` (`[]FailureDomainMapping`, optional): maps source failure domain names (from `Infrastructure`) to destination `failureDomains` entries. Required unless exactly one source and one destination failure domain exist; must cover every failure domain exactly once.
@@ -223,6 +223,10 @@ on the parent. Fixes are picked up while the migration is still in `Running`.
 | `SourceCleaned` | Source vCenter fully detached |
 | `Ready` | Migration complete, all operators healthy |
 
+For storage migrations, `StorageCSIReady` follows `MultiSiteConfigured`. It
+reports whether the CSI controller has rolled out the configuration for both
+vCenters. It can become `False` again if CSI health or configuration changes.
+
 ### Condition Reasons
 
 `Progressing`, `Completed`, `Failed`, `Paused`, `UnsupportedName`, `UnsupportedNamespace`, `DeletionBlocked`, `MappingRejected`, `Planning`, `PlanComplete`, `PlanBlocked`, `PlanningAfterStart`, `NotConfigured`, `StorageExecutionUnsupported`
@@ -233,7 +237,12 @@ on the parent. Fixes are picked up while the migration is still in `Running`.
 
 `PlanningRequired` is applied to `Ready` when `Running` is requested with storage enabled before storage planning has passed. Set `spec.state: Planning` and wait for `StoragePlanned=True` with reason `Completed`.
 
-`StorageExecutionUnsupported` is applied to `Ready` when `migrateStorage` is `true` and the workflow reaches the first disruptive condition, because storage migration execution is not implemented yet.
+`WaitingForStorageCSI` is applied to `StorageCSIReady` and `Ready` while the
+storage workflow waits for CSI to reconcile the configuration for both vCenters.
+
+`StorageExecutionUnsupported` is applied to `Ready` after both vCenters are
+configured for CSI because the storage workflow does not yet create target
+workers or move volumes. It is also reported for unsupported workflow selections.
 
 ## Print Columns
 

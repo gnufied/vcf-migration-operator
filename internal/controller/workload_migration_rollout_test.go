@@ -627,6 +627,56 @@ func TestEnsureWorkloadMigratedRolloutGate(t *testing.T) {
 	}
 }
 
+func TestEnsureTargetWorkersReadyStopsBeforeComputeContinuation(t *testing.T) {
+	ctx := context.Background()
+	const progressCondition = "TargetWorkerPreparation"
+	destFD := newTargetFailureDomain("target-fd-1")
+	targetMSName := workerMachineSetName("test-infra", destFD.Name)
+	sourceMS := newSourceMachineSetForRollout(1)
+	r := newRolloutReconciler(t, []runtime.Object{
+		newInfrastructureForRollout(),
+		sourceMS,
+		newCPMSUpdatedForRollout([]string{destFD.Name}, true),
+	})
+	migration := newMappingTestMigration([]configv1.VSpherePlatformFailureDomainSpec{destFD},
+		[]migrationv1alpha1.FailureDomainMapping{{Source: "source-fd-1", Destination: destFD.Name}})
+	machineMgr := openshift.NewMachineManager(r.KubeClient, r.MachineClient, r.DynamicClient)
+
+	ready, result, err := r.ensureTargetWorkersReady(ctx, migration, machineMgr, progressCondition)
+	if err != nil || ready || result.RequeueAfter != 30*time.Second {
+		t.Fatalf("creating target MachineSet: ready=%t, result=%+v, err=%v", ready, result, err)
+	}
+	assertMachineSetReplicas(t, ctx, r, targetMSName, 1)
+	requirePlanCondition(t, migration, progressCondition, migrationv1alpha1.ReasonProgressing, metav1.ConditionFalse)
+
+	machines := r.MachineClient.MachineV1beta1().Machines(openshift.MachineAPINamespace)
+	if _, err := machines.Create(ctx, newReadyWorkerMachineForRollout(targetMSName), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	ready, result, err = r.ensureTargetWorkersReady(ctx, migration, machineMgr, progressCondition)
+	if err != nil || ready || result.RequeueAfter != 30*time.Second {
+		t.Fatalf("waiting for target Node: ready=%t, result=%+v, err=%v", ready, result, err)
+	}
+
+	if _, err := r.KubeClient.CoreV1().Nodes().Create(ctx, newReadyNodeForRollout(rolloutReadyNodeName), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	ready, result, err = r.ensureTargetWorkersReady(ctx, migration, machineMgr, progressCondition)
+	if err != nil || !ready || result != (ctrl.Result{}) {
+		t.Fatalf("target workers ready: ready=%t, result=%+v, err=%v", ready, result, err)
+	}
+
+	if cond := apimeta.FindStatusCondition(migration.Status.Conditions, migrationv1alpha1.ConditionWorkloadMigrated); cond != nil {
+		t.Fatalf("worker preparation modified the compute condition: %+v", cond)
+	}
+	for _, action := range r.MachineClient.(*fakemachineclient.Clientset).Actions() {
+		if action.GetResource().Resource == "controlplanemachinesets" && action.GetVerb() != "get" {
+			t.Fatalf("worker preparation modified the CPMS: %v", action)
+		}
+	}
+	assertMachineSetReplicas(t, ctx, r, sourceMS.Name, 1)
+}
+
 // TestReconcileWorkloadMigratedFailedWorkerMachine is a controller-level
 // regression test for a terminally Failed worker Machine behind a target
 // MachineSet: the error surfaces from CheckMachinesReady through

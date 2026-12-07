@@ -1066,6 +1066,11 @@ const (
 	// (secrets, Infrastructure CRD, cloud-provider-config updated, pods restarted).
 	ConditionMultiSiteConfigured = "MultiSiteConfigured"
 
+	// ConditionStorageCSIReady indicates the vSphere CSI controller has rolled
+	// out the configuration for the source and target vCenters. It can become
+	// false again if the configuration or controller health changes.
+	ConditionStorageCSIReady = "StorageCSIReady"
+
 	// ConditionWorkloadMigrated indicates compute is running in the new location
 	// (new workers created, control plane rolled out, old MachineSets scaled to 0).
 	ConditionWorkloadMigrated = "WorkloadMigrated"
