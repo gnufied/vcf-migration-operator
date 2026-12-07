@@ -81,7 +81,7 @@ func blocker(reason, message string) migrationv1alpha1.StorageWorkloadMigrationB
 func Build(in Input) *Plan {
 	plan := &Plan{NamespaceMigrationPlanInstances: map[string]*NamespacePlan{}}
 
-	sources := plan.sourceFailureDomains(in.Infrastructure)
+	sources := plan.sourceFailureDomains(in)
 	plan.checkFailureDomainTopology(sources, in.Migration.Spec.FailureDomains, in.TopologyCategories)
 
 	classes := indexStorageClasses(in.StorageClasses)
@@ -93,15 +93,29 @@ func Build(in Input) *Plan {
 	return plan
 }
 
-func (p *Plan) sourceFailureDomains(infra *configv1.Infrastructure) []configv1.VSpherePlatformFailureDomainSpec {
-	if infra == nil {
+func (p *Plan) sourceFailureDomains(in Input) []configv1.VSpherePlatformFailureDomainSpec {
+	if in.Infrastructure == nil {
 		p.Blockers = append(p.Blockers, blocker("TopologyUnavailable", "source Infrastructure is unavailable; source failure domains cannot be resolved"))
 		return nil
 	}
-	if vsphere := infra.Spec.PlatformSpec.VSphere; vsphere != nil {
-		return vsphere.FailureDomains
+	platform := in.Infrastructure.Spec.PlatformSpec.VSphere
+	if platform == nil {
+		return nil
 	}
-	return nil
+	if !in.Migration.Status.StorageMigrationSelected {
+		return platform.FailureDomains
+	}
+	// During Running, MultiSiteConfigured adds the target domains to
+	// Infrastructure. They must not be treated as source domains on refresh.
+	var sourceDomains []configv1.VSpherePlatformFailureDomainSpec
+	for _, domain := range platform.FailureDomains {
+		if !slices.ContainsFunc(in.Migration.Spec.FailureDomains, func(target configv1.VSpherePlatformFailureDomainSpec) bool {
+			return domain.Name == target.Name && domain.Server == target.Server
+		}) {
+			sourceDomains = append(sourceDomains, domain)
+		}
+	}
+	return sourceDomains
 }
 
 func (p *Plan) checkFailureDomainTopology(sources, targets []configv1.VSpherePlatformFailureDomainSpec, categories []string) {

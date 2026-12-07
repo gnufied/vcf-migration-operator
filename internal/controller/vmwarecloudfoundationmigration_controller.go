@@ -113,17 +113,25 @@ type VmwareCloudFoundationMigrationReconciler struct {
 	lastCountedStabilityCheck time.Time
 }
 
-// conditionOrder defines the sequence in which conditions are evaluated.
-// The reconciler processes the first condition that is not True and returns.
-var conditionOrder = []string{
+// infrastructureConditionOrder is shared by compute and storage migrations.
+var infrastructureConditionOrder = []string{
 	migrationv1alpha1.ConditionInfrastructurePrepared,
 	migrationv1alpha1.ConditionStoragePlanned,
 	migrationv1alpha1.ConditionDestinationInitialized,
 	migrationv1alpha1.ConditionMultiSiteConfigured,
+}
+
+// conditionOrder is the full sequence for compute-only migrations.
+var conditionOrder = slices.Concat(infrastructureConditionOrder, []string{
 	migrationv1alpha1.ConditionWorkloadMigrated,
 	migrationv1alpha1.ConditionSourceCleaned,
 	migrationv1alpha1.ConditionReady,
-}
+})
+
+// storageConditionOrder stops after verifying CSI for both vCenters.
+var storageConditionOrder = slices.Concat(infrastructureConditionOrder, []string{
+	migrationv1alpha1.ConditionStorageCSIReady,
+})
 
 const reasonWaitingForVSpherePods = "WaitingForVSpherePods"
 
@@ -421,7 +429,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileWorkflow(ctx context
 	case migration.Status.StorageMigrationSelected:
 		// Clearing the opt-in does not authorize compute migration.
 		if !migration.Spec.MigrateStorage {
-			return r.stopBeforeStorageExecution(ctx, migration, baseStatus, r.StorageController.ForMigration(migration))
+			return r.stopBeforeStorageExecution(ctx, migration, baseStatus)
 		}
 	case hasVMotionSelection(migration):
 		return r.reconcileVMotionWorkflow(ctx, migration, baseStatus, state)
@@ -437,6 +445,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileWorkflow(ctx context
 		},
 		migrationv1alpha1.ConditionDestinationInitialized: r.ensureDestinationInitialized,
 		migrationv1alpha1.ConditionMultiSiteConfigured:    r.ensureMultiSiteConfigured,
+		migrationv1alpha1.ConditionStorageCSIReady:        r.ensureStorageCSIReady,
 		migrationv1alpha1.ConditionWorkloadMigrated:       r.ensureWorkloadMigrated,
 		migrationv1alpha1.ConditionSourceCleaned:          r.ensureSourceCleaned,
 		migrationv1alpha1.ConditionReady:                  r.ensureReady,
@@ -449,25 +458,22 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileWorkflow(ctx context
 	r.seedReadyCondition(migration)
 	ctx = r.stateContext(ctx, migration, state)
 
-	for _, condType := range conditionOrder {
-		if !isPlanningCondition(condType) {
-			if state == migrationv1alpha1.MigrationStatePlanning {
-				util.SetCondition(migration, migrationv1alpha1.ConditionReady, metav1.ConditionFalse, migrationv1alpha1.ReasonWaitingOnRunningAfterPlanning, "Plan has no blockers; set spec.state to Running to start")
-				return ctrl.Result{RequeueAfter: storage.PlanningResync}, r.updateStatus(ctx, migration, baseStatus)
-			}
-
-			// Storage always returns before any compute condition can advance.
-			if migration.Status.StorageMigrationSelected || migration.Spec.MigrateStorage {
-				return r.stopBeforeStorageExecution(ctx, migration, baseStatus, storageCtrl)
-			}
+	storageWorkflowRequested := migration.Status.StorageMigrationSelected || migration.Spec.MigrateStorage
+	conditions := conditionOrder
+	if storageWorkflowRequested {
+		conditions = storageConditionOrder
+	}
+	for _, condType := range conditions {
+		if stop, result, err := r.beforeExecutionCondition(ctx, migration, baseStatus, condType); stop {
+			return result, err
 		}
 
-		// skip the current handler of condition for now if it is already complete
-		// TODO: We need to revisit this for storage migration again
 		skipCondition := isConditionComplete(migration, condType)
-
-		// PVC inventory can change even when StoragePlanned is already True.
-		if condType == migrationv1alpha1.ConditionStoragePlanned && storageCtrl.ShouldRefreshPlan() {
+		switch condType {
+		case migrationv1alpha1.ConditionStoragePlanned:
+			skipCondition = !storageCtrl.ShouldRefreshPlan() && skipCondition
+		case migrationv1alpha1.ConditionStorageCSIReady:
+			// The CSI configuration and controller rollout can change at any time.
 			skipCondition = false
 		}
 		if skipCondition {
@@ -506,10 +512,9 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileWorkflow(ctx context
 			r.Recorder.Eventf(migration, nil, "Warning", "ConditionFailed", "ConditionFailed", "Condition %s failed: %v", condType, err)
 		}
 
-		// Commit a successful plan together with the final Ready condition.
-		// Persisting Ready=Planning here and updating it below would cause
-		// unchanged inventory to trigger another reconcile through status events.
-		if err == nil && condType == migrationv1alpha1.ConditionStoragePlanned && isConditionComplete(migration, condType) {
+		// Publish successful live storage checks together with the next
+		// workflow decision to avoid extra reconciles on unchanged observations.
+		if err == nil && isLiveStorageCondition(condType) && isConditionComplete(migration, condType) {
 			continue
 		}
 
@@ -525,6 +530,10 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileWorkflow(ctx context
 		return result, nil
 	}
 
+	if storageWorkflowRequested {
+		return r.stopBeforeStorageExecution(ctx, migration, baseStatus)
+	}
+
 	// All conditions True: migration complete.
 	if statusErr := r.updateStatus(ctx, migration, baseStatus); statusErr != nil {
 		log.Error(statusErr, "failed to update status")
@@ -534,15 +543,43 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileWorkflow(ctx context
 	return ctrl.Result{}, nil
 }
 
-// stopBeforeStorageExecution records the selected workflow after planning passes
-// and stops before any infrastructure changes.
-func (r *VmwareCloudFoundationMigrationReconciler) stopBeforeStorageExecution(ctx context.Context, migration *migrationv1alpha1.VmwareCloudFoundationMigration, baseStatus migrationv1alpha1.VmwareCloudFoundationMigrationStatus, storageCtrl storage.MigrationController) (ctrl.Result, error) {
-	storageCtrl.BlockUnsupportedStorageMigration()
-	result := ctrl.Result{RequeueAfter: storage.PlanningResync}
-	if migration.Status.StartTime == nil && !migration.Status.StorageMigrationSelected {
-		return result, r.markMigrationStarted(ctx, migration, baseStatus)
+// beforeExecutionCondition stops at the end of Planning and requires a
+// persisted storage workflow choice before starting its infrastructure changes.
+// It returns true when the caller should end this reconcile and return the
+// accompanying result and error. It returns false when the caller should
+// continue processing the current condition as usual.
+func (r *VmwareCloudFoundationMigrationReconciler) beforeExecutionCondition(ctx context.Context, migration *migrationv1alpha1.VmwareCloudFoundationMigration, baseStatus migrationv1alpha1.VmwareCloudFoundationMigrationStatus, condition string) (bool, ctrl.Result, error) {
+	if isPlanningCondition(condition) {
+		return false, ctrl.Result{}, nil
 	}
-	return result, r.updateStatus(ctx, migration, baseStatus)
+
+	if migration.Spec.State == migrationv1alpha1.MigrationStatePlanning {
+		util.SetCondition(migration, migrationv1alpha1.ConditionReady, metav1.ConditionFalse, migrationv1alpha1.ReasonWaitingOnRunningAfterPlanning, "Plan has no blockers; set spec.state to Running to start")
+		return true, ctrl.Result{RequeueAfter: storage.PlanningResync}, r.updateStatus(ctx, migration, baseStatus)
+	}
+
+	if !migration.Status.StorageMigrationSelected && !migration.Spec.MigrateStorage {
+		return false, ctrl.Result{}, nil
+	}
+
+	if migration.Status.StartTime == nil && !migration.Status.StorageMigrationSelected {
+		util.SetCondition(migration, migrationv1alpha1.ConditionReady, metav1.ConditionFalse, migrationv1alpha1.ReasonProgressing,
+			"Storage migration selected; preparing the destination and configuring both vCenters")
+		// A fresh reconcile must observe the recorded choice before mutation.
+		return true, ctrl.Result{}, r.markMigrationStarted(ctx, migration, baseStatus)
+	}
+
+	if migration.Status.StartTime == nil || !migration.Status.StorageMigrationSelected {
+		result, err := r.stopBeforeStorageExecution(ctx, migration, baseStatus)
+		return true, result, err
+	}
+	return false, ctrl.Result{}, nil
+}
+
+// stopBeforeStorageExecution stops before target worker creation and volume operations.
+func (r *VmwareCloudFoundationMigrationReconciler) stopBeforeStorageExecution(ctx context.Context, migration *migrationv1alpha1.VmwareCloudFoundationMigration, baseStatus migrationv1alpha1.VmwareCloudFoundationMigrationStatus) (ctrl.Result, error) {
+	r.StorageController.ForMigration(migration).BlockUnsupportedStorageMigration()
+	return ctrl.Result{RequeueAfter: storage.PlanningResync}, r.updateStatus(ctx, migration, baseStatus)
 }
 
 // ensureInfrastructurePrepared validates preflight checks and selects the
@@ -787,6 +824,12 @@ func (r *VmwareCloudFoundationMigrationReconciler) ensureMultiSiteConfigured(ctx
 	log := klog.FromContext(ctx)
 	condType := migrationv1alpha1.ConditionMultiSiteConfigured
 
+	if migration.Status.StorageMigrationSelected {
+		if _, err := r.StorageController.CheckStorageManagement(ctx, true); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
 	configApplied, err := r.hasTargetVCenterConfiguration(ctx, migration)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -890,29 +933,54 @@ func (r *VmwareCloudFoundationMigrationReconciler) ensureMultiSiteConfigured(ctx
 // cluster state (what exists and is ready) so the controller is idempotent
 // and safe to restart at any step.
 func (r *VmwareCloudFoundationMigrationReconciler) ensureWorkloadMigrated(ctx context.Context, migration *migrationv1alpha1.VmwareCloudFoundationMigration) (ctrl.Result, error) {
-	condType := migrationv1alpha1.ConditionWorkloadMigrated
+	machineMgr := openshift.NewMachineManager(r.KubeClient, r.MachineClient, r.DynamicClient)
+	ready, result, err := r.ensureTargetWorkersReady(ctx, migration, machineMgr, migrationv1alpha1.ConditionWorkloadMigrated)
+	if err != nil || !ready {
+		return result, err
+	}
 
+	// Once target workers are ready and the CPMS already targets the target failure
+	// domains, the CPMS update step is done: continue from the rollout and scale-down
+	// path, derived entirely from cluster state.
+	targetFDNames := failureDomainNames(migration.Spec.FailureDomains)
+	cpmsUpdated, err := machineMgr.IsCPMSUpdatedForFailureDomains(ctx, targetFDNames)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("checking CPMS update state: %w", err)
+	}
+	if cpmsUpdated {
+		return r.ensureWorkloadMigratedRolloutAndScaleDown(ctx, migration)
+	}
+
+	return r.ensureCPMSUpdated(ctx, migration, machineMgr, targetFDNames)
+}
+
+// ensureTargetWorkersReady creates mapped target worker MachineSets and waits for
+// their Machines and Nodes. It reports progress on the caller's condition and
+// leaves control plane changes and source worker retirement to the caller.
+func (r *VmwareCloudFoundationMigrationReconciler) ensureTargetWorkersReady(
+	ctx context.Context,
+	migration *migrationv1alpha1.VmwareCloudFoundationMigration,
+	machineMgr *openshift.MachineManager,
+	progressCondition string,
+) (bool, ctrl.Result, error) {
 	if len(migration.Spec.FailureDomains) == 0 {
-		return ctrl.Result{}, fmt.Errorf("spec.failureDomains must not be empty")
+		return false, ctrl.Result{}, fmt.Errorf("spec.failureDomains must not be empty")
 	}
 	for i := range migration.Spec.FailureDomains {
 		if migration.Spec.FailureDomains[i].Topology.Template == "" {
-			return ctrl.Result{}, fmt.Errorf("spec.failureDomains[%d].topology.template is required (failure domain %q)", i, migration.Spec.FailureDomains[i].Name)
+			return false, ctrl.Result{}, fmt.Errorf("spec.failureDomains[%d].topology.template is required (failure domain %q)", i, migration.Spec.FailureDomains[i].Name)
 		}
 	}
 
 	infraMgr := openshift.NewInfrastructureManager(r.ConfigClient)
 	infra, err := infraMgr.Get(ctx)
 	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("getting infrastructure: %w", err)
+		return false, ctrl.Result{}, fmt.Errorf("getting infrastructure: %w", err)
 	}
 	if infra.Status.InfrastructureName == "" {
-		return ctrl.Result{}, fmt.Errorf("infrastructure status has no InfrastructureName")
+		return false, ctrl.Result{}, fmt.Errorf("infrastructure status has no InfrastructureName")
 	}
 	infraID := infra.Status.InfrastructureName
-
-	machineMgr := openshift.NewMachineManager(r.KubeClient, r.MachineClient, r.DynamicClient)
-	targetFDNames := failureDomainNames(migration.Spec.FailureDomains)
 
 	var infraFDs []configv1.VSpherePlatformFailureDomainSpec
 	if infra.Spec.PlatformSpec.VSphere != nil {
@@ -928,25 +996,25 @@ func (r *VmwareCloudFoundationMigrationReconciler) ensureWorkloadMigrated(ctx co
 	mappings := migration.Status.FailureDomainMappings
 	if len(mappings) == 0 {
 		if mappings, err = seedFailureDomainMappings(migration, infraFDs); err != nil {
-			return ctrl.Result{}, fmt.Errorf("recovering failure domain mappings for an in-flight migration: %w", err)
+			return false, ctrl.Result{}, fmt.Errorf("recovering failure domain mappings for an in-flight migration: %w", err)
 		}
 		// No recorded mapping means pre-mapping provenance, not proof that a source was always empty.
 		var legacyNames []string
 		for _, mapping := range mappings {
 			sourceFD := util.FindFailureDomainByName(infraFDs, mapping.Source)
 			if sourceFD == nil {
-				return ctrl.Result{}, fmt.Errorf("recovering source failure domain %q", mapping.Source)
+				return false, ctrl.Result{}, fmt.Errorf("recovering source failure domain %q", mapping.Source)
 			}
 			sources, err := machineMgr.GetMachineSetsByFailureDomain(ctx, sourceFD.Server, sourceFD)
 			if err != nil {
-				return ctrl.Result{}, err
+				return false, ctrl.Result{}, err
 			}
 			base := workerMachineSetName(infraID, mapping.Destination, migration.Status.WorkerMachineSetNames...)
 			// Destination inventory can be persisted before the recovered mappings.
 			if len(sources) == 0 && len(recordedWorkerMachineSetNames(migration.Status.WorkerMachineSetNames, base)) == 0 {
 				name := fmt.Sprintf("%s-worker-%s", infraID, sanitizeRFC1123(mapping.Destination))
 				if len(name) > maxGeneratedMachineSetNameLen {
-					return ctrl.Result{}, fmt.Errorf("recovering invalid legacy MachineSet name %q", name)
+					return false, ctrl.Result{}, fmt.Errorf("recovering invalid legacy MachineSet name %q", name)
 				}
 				legacyNames = append(legacyNames, name)
 			}
@@ -964,13 +1032,13 @@ func (r *VmwareCloudFoundationMigrationReconciler) ensureWorkloadMigrated(ctx co
 	// VCenters[0]'s neighbor and the source is removed late in the migration.
 	sourceServer, err := sourceVCenterServer(infraFDs, mappings)
 	if err != nil {
-		return ctrl.Result{}, err
+		return false, ctrl.Result{}, err
 	}
 	// Refuse here as well as in scaleDownSourceMachineSets: Step 1 would
 	// otherwise create destination MachineSets on a source server that is also
 	// a configured destination.
 	if isConfiguredDestination(migration, sourceServer) {
-		return ctrl.Result{}, fmt.Errorf("refusing to migrate workers from %q: server is a configured destination failure domain", sourceServer)
+		return false, ctrl.Result{}, fmt.Errorf("refusing to migrate workers from %q: server is a configured destination failure domain", sourceServer)
 	}
 
 	r.updateWorkloadProgress(ctx, migration, machineMgr, infraID, sourceServer)
@@ -983,46 +1051,40 @@ func (r *VmwareCloudFoundationMigrationReconciler) ensureWorkloadMigrated(ctx co
 	// silently drop capacity.
 	allTargetMSExist, err := r.targetMachineSetsExist(ctx, migration, machineMgr, infraID, mappings, infraFDs)
 	if err != nil {
-		return ctrl.Result{}, err
+		return false, ctrl.Result{}, err
 	}
 	if !allTargetMSExist {
-		return r.createMappedWorkerMachineSets(ctx, migration, machineMgr, infraID, mappings, infraFDs)
+		util.SetCondition(migration, progressCondition, metav1.ConditionFalse, migrationv1alpha1.ReasonProgressing, "Creating new worker MachineSets")
+		result, err := r.createMappedWorkerMachineSets(ctx, migration, machineMgr, infraID, mappings, infraFDs)
+		if err == nil {
+			util.SetCondition(migration, progressCondition, metav1.ConditionFalse, migrationv1alpha1.ReasonProgressing, "Workers created, waiting for machines ready")
+		}
+		return false, result, err
 	}
 
 	// Step 2: Wait for target worker machines and nodes to be ready (cluster state).
 	workerFDs, err := workerReadinessFailureDomains(ctx, machineMgr, infraID, mappings, infraFDs, migration.Spec.FailureDomains, migration.Status.WorkerMachineSetNames)
 	if err != nil {
-		return ctrl.Result{}, err
+		return false, ctrl.Result{}, err
 	}
 	// Readiness must never pass on an empty failure-domain list: destination
 	// MachineSets were recorded, so an empty list means they are gone.
 	if len(workerFDs) == 0 && len(migration.Status.WorkerMachineSetNames) > 0 {
-		util.SetCondition(migration, condType, metav1.ConditionFalse, migrationv1alpha1.ReasonProgressing,
+		util.SetCondition(migration, progressCondition, metav1.ConditionFalse, migrationv1alpha1.ReasonProgressing,
 			"Waiting for recorded target worker MachineSets to exist")
-		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		return false, ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 	readiness, err := checkWorkerReadiness(ctx, machineMgr, workerFDs, infraID, migration.Status.WorkerMachineSetNames)
 	if err != nil {
-		return ctrl.Result{}, err
+		return false, ctrl.Result{}, err
 	}
 	if !readiness.Ready {
-		util.SetCondition(migration, condType, metav1.ConditionFalse, migrationv1alpha1.ReasonProgressing,
+		util.SetCondition(migration, progressCondition, metav1.ConditionFalse, migrationv1alpha1.ReasonProgressing,
 			fmt.Sprintf("Waiting for target workers (machines %d/%d ready, nodes %d/%d ready)", readiness.MachinesReady, readiness.MachinesTotal, readiness.NodesReady, readiness.NodesTotal))
-		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		return false, ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 
-	// Once target workers are ready and the CPMS already targets the target failure
-	// domains, the CPMS update step is done: continue from the rollout and scale-down
-	// path, derived entirely from cluster state.
-	cpmsUpdated, err := machineMgr.IsCPMSUpdatedForFailureDomains(ctx, targetFDNames)
-	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("checking CPMS update state: %w", err)
-	}
-	if cpmsUpdated {
-		return r.ensureWorkloadMigratedRolloutAndScaleDown(ctx, migration)
-	}
-
-	return r.ensureCPMSUpdated(ctx, migration, machineMgr, targetFDNames)
+	return true, ctrl.Result{}, nil
 }
 
 func (r *VmwareCloudFoundationMigrationReconciler) ensureCPMSUpdated(
@@ -1889,8 +1951,12 @@ func mergeCompletionRecord(migration, latest *migrationv1alpha1.VmwareCloudFound
 	return false, nil
 }
 
-// mergeStatusConditions applies current-generation deltas, allowing planning
-// revalidation before execution while preserving concurrently committed success.
+func isLiveStorageCondition(condition string) bool {
+	return condition == migrationv1alpha1.ConditionStoragePlanned || condition == migrationv1alpha1.ConditionStorageCSIReady
+}
+
+// mergeStatusConditions applies current-generation deltas, allowing live
+// conditions to be revalidated while preserving concurrently committed success.
 func mergeStatusConditions(ctx context.Context, migration, latest *migrationv1alpha1.VmwareCloudFoundationMigration, baseStatus migrationv1alpha1.VmwareCloudFoundationMigrationStatus) bool {
 	log := klog.FromContext(ctx)
 	hasChanges := false
@@ -1914,11 +1980,9 @@ func mergeStatusConditions(ctx context.Context, migration, latest *migrationv1al
 		keepExistingSuccess := existingCond != nil &&
 			existingCond.Status == metav1.ConditionTrue && cond.Status != metav1.ConditionTrue
 
-		// Live planning can discover blockers after an earlier success.
-		if keepExistingSuccess && isPlanningCondition(cond.Type) {
-			newerGeneration := latest.Status.StartTime == nil && cond.ObservedGeneration > existingCond.ObservedGeneration
-			canRefreshInventory := canRefreshPlan(latest, baseStatus, cond.Type, *existingCond)
-			if newerGeneration || canRefreshInventory {
+		if keepExistingSuccess {
+			newerPlan := isPlanningCondition(cond.Type) && latest.Status.StartTime == nil && cond.ObservedGeneration > existingCond.ObservedGeneration
+			if newerPlan || canRefreshStorageCondition(latest, baseStatus, *existingCond) {
 				keepExistingSuccess = false
 			}
 		}
@@ -1940,17 +2004,18 @@ func mergeStatusConditions(ctx context.Context, migration, latest *migrationv1al
 	return hasChanges
 }
 
-// canRefreshPlan allows an inventory change only if no newer writer changed the
-// condition since this reconcile read it. Started compute workflows keep their plan.
-func canRefreshPlan(latest *migrationv1alpha1.VmwareCloudFoundationMigration, base migrationv1alpha1.VmwareCloudFoundationMigrationStatus, condition string, existing metav1.Condition) bool {
-	if condition != migrationv1alpha1.ConditionStoragePlanned {
+// canRefreshStorageCondition allows a live storage observation only if no newer
+// writer changed it since this reconcile read it. Started compute workflows keep
+// their plan.
+func canRefreshStorageCondition(latest *migrationv1alpha1.VmwareCloudFoundationMigration, base migrationv1alpha1.VmwareCloudFoundationMigrationStatus, existing metav1.Condition) bool {
+	if !isLiveStorageCondition(existing.Type) {
 		return false
 	}
 	if latest.Status.StartTime != nil && (!base.StorageMigrationSelected || !latest.Status.StorageMigrationSelected) {
 		return false
 	}
 
-	previous := apimeta.FindStatusCondition(base.Conditions, condition)
+	previous := apimeta.FindStatusCondition(base.Conditions, existing.Type)
 	if previous == nil {
 		return false
 	}
@@ -2483,8 +2548,6 @@ func planMappedWorkerMachineSets(ctx context.Context, machineMgr *openshift.Mach
 
 func (r *VmwareCloudFoundationMigrationReconciler) createMappedWorkerMachineSets(ctx context.Context, migration *migrationv1alpha1.VmwareCloudFoundationMigration, machineMgr *openshift.MachineManager, infraID string, mappings []migrationv1alpha1.FailureDomainMapping, infraFDs []configv1.VSpherePlatformFailureDomainSpec) (ctrl.Result, error) {
 	log := klog.FromContext(ctx)
-	condType := migrationv1alpha1.ConditionWorkloadMigrated
-	util.SetCondition(migration, condType, metav1.ConditionFalse, migrationv1alpha1.ReasonProgressing, "Creating new worker MachineSets")
 	createdAny := false
 	// A source MachineSet must feed exactly one destination failure domain;
 	// ambiguous source topology would otherwise duplicate its replicas.
@@ -2593,7 +2656,6 @@ func (r *VmwareCloudFoundationMigrationReconciler) createMappedWorkerMachineSets
 	if createdAny {
 		r.Recorder.Eventf(migration, nil, "Normal", "WorkersCreated", "WorkersCreated", "New worker MachineSets created on target vCenter")
 	}
-	util.SetCondition(migration, condType, metav1.ConditionFalse, migrationv1alpha1.ReasonProgressing, "Workers created, waiting for machines ready")
 	return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 }
 

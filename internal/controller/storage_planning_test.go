@@ -326,7 +326,7 @@ func TestRunningBlockedPlan(t *testing.T) {
 	}
 	unblocked := reconcilePlan(t, r, m)
 	requirePlanCondition(t, unblocked, migrationv1alpha1.ConditionStoragePlanned, migrationv1alpha1.ReasonCompleted, metav1.ConditionTrue)
-	requirePlanCondition(t, unblocked, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonStorageExecutionUnsupported, metav1.ConditionFalse)
+	requirePlanCondition(t, unblocked, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonProgressing, metav1.ConditionFalse)
 	if unblocked.Status.StartTime == nil || !unblocked.Status.StorageMigrationSelected {
 		t.Fatal("unblocked Running migration did not record the storage workflow")
 	}
@@ -397,7 +397,7 @@ func TestRunningRejectsPlanWithStorageDisabled(t *testing.T) {
 	}
 }
 
-func TestRunningStorageExecutionUnsupported(t *testing.T) {
+func TestRunningPersistsStorageChoiceBeforeInfrastructure(t *testing.T) {
 	for _, tt := range []struct {
 		name          string
 		withoutVolume bool
@@ -424,14 +424,14 @@ func TestRunningStorageExecutionUnsupported(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Reconcile: %v", err)
 			}
-			if result.RequeueAfter != storage.PlanningResync {
-				t.Fatalf("RequeueAfter = %v, want %v", result.RequeueAfter, storage.PlanningResync)
+			if result != (ctrl.Result{}) {
+				t.Fatalf("result = %+v, want requeue through the status update", result)
 			}
 			if err := r.Get(ctx, client.ObjectKeyFromObject(m), m); err != nil {
 				t.Fatal(err)
 			}
 			requirePlanCondition(t, m, migrationv1alpha1.ConditionStoragePlanned, migrationv1alpha1.ReasonCompleted, metav1.ConditionTrue)
-			requirePlanCondition(t, m, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonStorageExecutionUnsupported, metav1.ConditionFalse)
+			requirePlanCondition(t, m, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonProgressing, metav1.ConditionFalse)
 			if m.Status.StartTime == nil || !m.Status.StorageMigrationSelected {
 				t.Fatal("storage workflow choice and StartTime were not persisted")
 			}
@@ -446,17 +446,6 @@ func TestRunningStorageExecutionUnsupported(t *testing.T) {
 					t.Fatalf("unsupported storage execution entered %s", condition)
 				}
 			}
-			recorder := r.Recorder.(*events.FakeRecorder)
-			if !drainRecorder(recorder, migrationv1alpha1.ReasonStorageExecutionUnsupported) {
-				t.Fatal("missing StorageExecutionUnsupported event")
-			}
-			unchanged := reconcilePlan(t, r, m)
-			if unchanged.ResourceVersion != m.ResourceVersion {
-				t.Fatal("unchanged execution guard caused a status update")
-			}
-			if drainRecorder(recorder, migrationv1alpha1.ReasonStorageExecutionUnsupported) {
-				t.Fatal("unchanged execution guard repeated its warning event")
-			}
 		})
 	}
 }
@@ -470,7 +459,6 @@ func TestRecordedStorageWorkflowNeverEntersCompute(t *testing.T) {
 		cpmsUpdated        bool
 		allAwaitingQuiesce bool
 	}{
-		{name: "restart immediately after recording start"},
 		{name: "storage opt-in cleared", clearOptIn: true},
 		{name: "vMotion selected", selectVMotion: true},
 		{name: "storage opt-in cleared and vMotion selected", clearOptIn: true, selectVMotion: true},
@@ -513,7 +501,8 @@ func TestRecordedStorageWorkflowNeverEntersCompute(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if tt.workloadMigrated || tt.cpmsUpdated {
+			if !tt.clearOptIn && !tt.selectVMotion {
+				setStorageCSIConfiguration(t, r, started)
 				for _, condition := range []string{migrationv1alpha1.ConditionDestinationInitialized, migrationv1alpha1.ConditionMultiSiteConfigured} {
 					util.SetCondition(started, condition, metav1.ConditionTrue, migrationv1alpha1.ReasonCompleted, "done")
 				}
