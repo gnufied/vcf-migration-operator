@@ -265,7 +265,15 @@ func TestPVCEventsEnqueueOnlyWhileStoragePlanRefreshes(t *testing.T) {
 		{name: "paused", change: func(m *migrationv1alpha1.VmwareCloudFoundationMigration) {
 			m.Spec.State = migrationv1alpha1.MigrationStatePaused
 		}},
-		{name: "started", change: func(m *migrationv1alpha1.VmwareCloudFoundationMigration) {
+		{name: "started storage migration", change: func(m *migrationv1alpha1.VmwareCloudFoundationMigration) {
+			m.Spec.State = migrationv1alpha1.MigrationStateRunning
+			now := metav1.Now()
+			m.Status.StartTime = &now
+		}, enqueue: true},
+		{name: "started compute-only migration", change: func(m *migrationv1alpha1.VmwareCloudFoundationMigration) {
+			m.Spec.State = migrationv1alpha1.MigrationStateRunning
+			m.Spec.MigrateStorage = false
+			m.Spec.Storage = nil
 			now := metav1.Now()
 			m.Status.StartTime = &now
 		}},

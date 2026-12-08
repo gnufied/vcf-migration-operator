@@ -27,20 +27,22 @@ and cutover belong to the later phases in the [end-to-end plan](../plans/csi-vol
 VMO never writes `spec.state`. With storage migration enabled, set
 `spec.state: Planning` and wait for `StoragePlanned=True` with reason
 `Completed` before setting `Running`. A storage-disabled plan (`NotConfigured`)
-does not qualify. A direct start reports `Ready=False` with reason
-`PlanningRequired` before preflight or storage discovery.
+does not qualify. The API server rejects creating a storage migration in
+`Running`. If the planning admission policy is unavailable, the controller
+reports `Ready=False` with reason `PlanningRequired` for an update to `Running`
+without a successful plan.
 
 - `Pending` (default): no migration workflow runs.
 - `Planning`: stops after the planning conditions without setting `startTime`.
 - `Running`: with storage enabled, refreshes the namespace SWMs. If there
-  are no blockers, records `status.startTime` and `status.storageMigrationSelected`
-  before starting [Phase 02 infrastructure setup](02-target-preparation-and-precopy.md).
-  With storage disabled, compute can proceed only if storage was never selected.
+  are no blockers, records `status.startTime` before starting
+  [Phase 02 infrastructure setup](02-target-preparation-and-precopy.md).
+  Once the start time is set, admission prevents changes to `spec.migrateStorage`.
 - `Paused`: stops the workflow and reports `Ready=False`, reason `Paused`,
   for an in-progress migration. Resume by setting `Running`.
 
-With `status.startTime` already set, `Planning` or `Pending` (including an
-empty state) stops the workflow with `Ready=False`, reason `PlanningAfterStart`.
+Once `status.startTime` is set, the API server only accepts state changes to
+`Running` or `Paused`.
 
 ## 2. Reconcile loop
 
@@ -84,9 +86,7 @@ continues to refresh its storage inventory.
 and ignores stale-generation updates. Before execution, a newer generation may
 downgrade a successful planning condition. A same-generation refresh may
 downgrade `StoragePlanned=True` only if the committed condition still matches
-the snapshot used by this reconcile. The merge also lets
-`PlanningAfterStart` or `StorageExecutionUnsupported` replace `Ready=True`
-when rejecting a newer spec generation.
+the snapshot used by this reconcile.
 
 Before recording the first `startTime`, the status writer checks that the
 migration is not being deleted, that its generation and spec are unchanged,
@@ -403,7 +403,7 @@ The planner does not list Namespace objects.
 
 ### State transitions and plan freshness ([§1](#1-state-semantics), [§2](#2-reconcile-loop))
 
-- [x] Publish the planning result and persist the storage choice before
+- [x] Publish the planning result and persist `status.startTime` before
   `DestinationInitialized`, including when the inventory is empty.
 - [x] Refresh pre-start inventory even for the same generation; guard status
   writes and the first `startTime` against stale results.

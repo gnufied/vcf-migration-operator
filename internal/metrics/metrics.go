@@ -158,7 +158,7 @@ func PhaseFromConditions(status *migrationv1alpha1.VmwareCloudFoundationMigratio
 		switch ready.Reason {
 		case migrationv1alpha1.ReasonPaused:
 			return "Paused"
-		case migrationv1alpha1.ReasonPlanning, migrationv1alpha1.ReasonPlanningAfterStart:
+		case migrationv1alpha1.ReasonPlanning:
 			return "Planning"
 		case migrationv1alpha1.ReasonWaitingOnRunningAfterPlanning:
 			return "WaitingOnRunningAfterPlanning"

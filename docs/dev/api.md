@@ -121,7 +121,7 @@ planned target failure domain and datastore. See
 ### MigrationState Enum
 
 - `Pending`: migration has not started.
-- `Planning`: the cluster administrator has requested migration planning. The reconciler runs only `InfrastructurePrepared` and `StoragePlanned`, then sets `Ready=False` with reason `PlanComplete` (or `PlanBlocked` when storage blockers exist) and re-checks periodically. Planning is rejected with `PlanningAfterStart` once the migration has started.
+- `Planning`: the cluster administrator has requested migration planning. The reconciler runs only `InfrastructurePrepared` and `StoragePlanned`, then sets `Ready=False` with reason `WaitingOnRunningAfterPlanning` (or `PlanBlocked` when storage blockers exist) and re-checks periodically. The API server rejects a change to `Planning` once `status.startTime` is set.
 - `Running`: migration is actively progressing.
 - `Paused`: migration is paused by the user.
 
@@ -296,11 +296,9 @@ vCenters. It can become `False` again if CSI health or configuration changes.
 
 ### Condition Reasons
 
-`Progressing`, `Completed`, `Failed`, `Paused`, `UnsupportedName`, `UnsupportedNamespace`, `DeletionBlocked`, `MappingRejected`, `Planning`, `PlanComplete`, `PlanBlocked`, `PlanningAfterStart`, `NotConfigured`, `StorageExecutionUnsupported`
+`Progressing`, `Completed`, `Failed`, `Paused`, `UnsupportedName`, `UnsupportedNamespace`, `DeletionBlocked`, `MappingRejected`, `Planning`, `WaitingOnRunningAfterPlanning`, `PlanBlocked`, `NotConfigured`, `StorageExecutionUnsupported`
 
 `Paused` is applied to the `Ready` condition while `spec.state` is `Paused` (message explains how to resume); it is cleared and replaced with `Progressing` when the migration is resumed.
-
-`PlanningAfterStart` is applied to `Ready` when `spec.state` is set to `Planning` or `Pending` after the migration has started, including after completion.
 
 `PlanningRequired` is applied to `Ready` when `Running` is requested with storage enabled before storage planning has passed. Set `spec.state: Planning` and wait for `StoragePlanned=True` with reason `Completed`.
 

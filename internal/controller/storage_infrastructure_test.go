@@ -34,11 +34,11 @@ func TestStorageInfrastructureRechecksCSIConfiguration(t *testing.T) {
 		t.Fatal(err)
 	}
 	m = reconcilePlan(t, r, m)
-	if m.Status.StartTime == nil || !m.Status.StorageMigrationSelected {
-		t.Fatal("storage workflow choice was not persisted")
+	if m.Status.StartTime == nil {
+		t.Fatal("storage migration start time was not persisted")
 	}
 
-	// The first reconcile after the persisted choice attempts destination
+	// The first reconcile after recording the start time attempts destination
 	// initialization. The fixture deliberately has no target credentials yet.
 	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(m)}); err == nil || !strings.Contains(err.Error(), "getting credentials for target.example.com") {
 		t.Fatalf("destination initialization on resume: %v", err)

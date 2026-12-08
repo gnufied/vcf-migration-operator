@@ -2,7 +2,7 @@
 
 **Status: partly implemented.** With `spec.migrateStorage: true`, the controller
 requires successful `Planning`, then refreshes namespace storage plans in
-`Running`. When they have no blockers, it records the storage workflow choice,
+`Running`. When they have no blockers, it records `status.startTime`,
 initializes the destination and configures both vCenters. It checks the CSI
 Operator status, rendered driver configuration, and controller rollout, then
 stops at `StorageExecutionUnsupported` before creating target workers. For
@@ -23,17 +23,16 @@ distinguishes existing pieces from proposed work.
 
 Use the live [Phase 01 inventory](01-planning-phase.md#plan-freshness) and keep
 discovering source volumes during `Running`. Before making infrastructure
-changes, persist `status.startTime` and `status.storageMigrationSelected`
-together.
+changes, persist `status.startTime`. Admission then prevents changes to
+`spec.migrateStorage`.
 Verify that the migration UID, spec, and `Running` state are still current
 and that deletion has not started.
 
 Keep the `StorageExecutionUnsupported` guard before target worker preparation
 until target preparation, precopy, and the stop at `AwaitingQuiesce` are ready.
-A migration that has never
-recorded the storage choice keeps its compute-only behavior when `migrateStorage`
-is false. Selecting cross-vCenter vMotion and enabling storage migration together
-is unsupported.
+When `spec.migrateStorage` is false, the operator follows the compute-only
+path. Admission rejects enabling storage migration together with cross-vCenter
+vMotion.
 
 ## 2. Create target capacity without retiring source workers
 
@@ -44,12 +43,11 @@ waits for Machines and Nodes. It then calls `ensureCPMSUpdated` or resumes
 preparation and readiness steps so storage execution can use them without
 entering either continuation.
 
-After restart, the recorded workflow selects the storage path **before**
-selecting the compute workflow (including VMotion) or skipping steps based
-on completed conditions. Clearing `migrateStorage` or switching to vMotion
-blocks further progress and preserves the recorded storage choice. An existing
-`WorkloadMigrated=True` or an already-updated CPMS cannot send a running
-storage migration down the compute path.
+After restart, the operator selects the storage path using the frozen
+`spec.migrateStorage` value. Admission rejects clearing it or switching to
+vMotion after `status.startTime` is set. An existing `WorkloadMigrated=True`
+or an already-updated CPMS cannot send a running storage migration down the
+compute path.
 
 1. After recording the start, run `DestinationInitialized` and
    `MultiSiteConfigured`; both vCenters must remain available to CSI.
@@ -307,18 +305,17 @@ for an unrecoverable conflict.
 
 - [x] On the existing compute path, create mapped target MachineSets and
   wait for worker Machines and Nodes in `ensureWorkloadMigrated`.
-- [x] Record storage workflow choice with `startTime` and dispatch storage
-  before the compute path. Test that a concurrent spec change rejects
-  the commit. Test restart right after the commit, cleared opt-in, changed
-  engine, stale `WorkloadMigrated=True`, already-updated CPMS, empty
-  inventory, and all SWMs waiting. None may reach compute continuation.
-  Keep compute-only regression coverage.
+- [x] Persist `status.startTime` before infrastructure changes and use
+  `spec.migrateStorage` to select the storage path. Test that a concurrent spec
+  change prevents recording the start. Test that restarting with
+  `WorkloadMigrated=True`, an already-updated CPMS, or all SWMs waiting does not
+  enter the compute path. Test that an empty inventory can still start.
 - [x] Extract shared target worker MachineSet creation and Machine/Node
   readiness from `ensureWorkloadMigrated`. Keep CPMS updates and source
   worker scale-down in the compute caller. Test that compute behavior is
   unchanged and the storage guard still stops before infrastructure changes.
 - [x] Run `DestinationInitialized` and `MultiSiteConfigured` on the storage
-  path after the storage choice is persisted. Report `StorageCSIReady` once
+  path after `status.startTime` is persisted. Report `StorageCSIReady` once
   the CSI Operator is healthy and the CSI controller has rolled out a
   configuration containing both vCenters. Recheck whenever the storage
   workflow reaches this condition, even after it was `True`. Real-cluster
@@ -333,7 +330,7 @@ for an unrecoverable conflict.
   test a namespace selector that excludes every target.
 - [x] Refresh source inventory during `Running` while SWMs are still in
   `Planning`. Test discovery of new namespaces and PVCs and continued
-  namespace discovery after the storage choice is persisted.
+  namespace discovery after `status.startTime` is persisted.
 - [ ] Extend live refresh to SWMs that have left `Planning` without losing
   copy checkpoints. Exclude only verified migration targets from source
   discovery and revalidate each namespace before precopy. Test that a new
