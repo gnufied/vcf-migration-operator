@@ -71,13 +71,10 @@ type credentials struct {
 // until the complete storage workflow is implemented, preserving valid plans.
 func (s *StorageController) BlockUnsupportedStorageMigration() bool {
 	migration := s.migration
-	if !migration.Spec.MigrateStorage && !migration.Status.StorageMigrationSelected {
+	if !migration.Spec.MigrateStorage {
 		return false
 	}
-	message := "Storage migration cannot proceed to target worker preparation or volume operations in this build"
-	if migration.Status.StorageMigrationSelected && !migration.Spec.MigrateStorage {
-		message = "Cannot clear spec.migrateStorage after storage migration was selected; restore it to continue"
-	}
+	const message = "Storage migration cannot proceed to target worker preparation or volume operations in this build"
 	changed := util.SetCondition(migration, migrationv1alpha1.ConditionReady, metav1.ConditionFalse, migrationv1alpha1.ReasonStorageExecutionUnsupported, message)
 	if changed && s.Recorder != nil {
 		s.Recorder.Eventf(migration, nil, "Warning", migrationv1alpha1.ReasonStorageExecutionUnsupported, migrationv1alpha1.ConditionReady, "%s", message)
@@ -170,9 +167,6 @@ func (s *StorageController) ShouldRefreshPlan() bool {
 
 func shouldRefreshPlan(m *migrationv1alpha1.VmwareCloudFoundationMigration) bool {
 	if !m.Spec.MigrateStorage {
-		return false
-	}
-	if m.Status.StartTime != nil && !m.Status.StorageMigrationSelected {
 		return false
 	}
 	return m.Spec.State == migrationv1alpha1.MigrationStatePlanning || m.Spec.State == migrationv1alpha1.MigrationStateRunning

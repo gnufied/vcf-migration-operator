@@ -20,7 +20,6 @@ import (
 
 	migrationv1alpha1 "github.com/openshift/vcf-migration-operator/api/v1alpha1"
 	"github.com/openshift/vcf-migration-operator/internal/controller/storage"
-	"github.com/openshift/vcf-migration-operator/internal/util"
 )
 
 // addPlannedVolume adds a bound vSphere PV and PVC in namespace to the fixture.
@@ -174,65 +173,5 @@ func TestStoragePlansReleasedWithMigrationRecord(t *testing.T) {
 	}
 	if plans := listStoragePlans(t, r); len(plans) != 0 {
 		t.Fatalf("SWMs = %+v, want none after the migration record was released", plans)
-	}
-}
-
-// completeMigration records a completed compute-only migration at generation 1
-// and returns it with spec changes applied at generation 2.
-func completeMigration(t *testing.T, r *VmwareCloudFoundationMigrationReconciler, m *migrationv1alpha1.VmwareCloudFoundationMigration, change func(*migrationv1alpha1.VmwareCloudFoundationMigration)) *migrationv1alpha1.VmwareCloudFoundationMigration {
-	t.Helper()
-	ctx := context.Background()
-	m.Spec.State = migrationv1alpha1.MigrationStateRunning
-	m.Spec.MigrateStorage = false
-	m.Spec.Storage = nil
-	if err := r.Update(ctx, m); err != nil {
-		t.Fatal(err)
-	}
-	for _, condition := range conditionOrder {
-		util.SetCondition(m, condition, metav1.ConditionTrue, migrationv1alpha1.ReasonCompleted, "done")
-	}
-	now := metav1.Now()
-	m.Status.StartTime = &now
-	m.Status.CompletionTime = &now
-	if err := r.Status().Update(ctx, m); err != nil {
-		t.Fatal(err)
-	}
-	change(m)
-	m.Generation++
-	if err := r.Update(ctx, m); err != nil {
-		t.Fatal(err)
-	}
-	return m
-}
-
-func TestCompletedMigrationRejectsEnabledStorage(t *testing.T) {
-	r, m := planningFixture(t)
-	m = completeMigration(t, r, m, func(m *migrationv1alpha1.VmwareCloudFoundationMigration) {
-		m.Spec.MigrateStorage = true
-	})
-	got := reconcilePlan(t, r, m)
-	requirePlanCondition(t, got, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonStorageExecutionUnsupported, metav1.ConditionFalse)
-}
-
-func TestCompletedMigrationReportsPlanningAfterStart(t *testing.T) {
-	r, m := planningFixture(t)
-	m = completeMigration(t, r, m, func(m *migrationv1alpha1.VmwareCloudFoundationMigration) {
-		m.Spec.State = migrationv1alpha1.MigrationStatePlanning
-	})
-	got := reconcilePlan(t, r, m)
-	requirePlanCondition(t, got, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonPlanningAfterStart, metav1.ConditionFalse)
-}
-
-func TestStatusKeepsCompletedReadyOverSameGenerationRejection(t *testing.T) {
-	existing := metav1.Condition{Type: migrationv1alpha1.ConditionReady, Status: metav1.ConditionTrue, ObservedGeneration: 2}
-	for _, reason := range []string{migrationv1alpha1.ReasonPlanningAfterStart, migrationv1alpha1.ReasonStorageExecutionUnsupported} {
-		sameGeneration := metav1.Condition{Type: migrationv1alpha1.ConditionReady, Status: metav1.ConditionFalse, Reason: reason, ObservedGeneration: 2}
-		if isReadyRejectionOfNewerSpec(sameGeneration, existing) {
-			t.Fatalf("isReadyRejectionOfNewerSpec(%s, same generation) = true, want false", reason)
-		}
-	}
-	paused := metav1.Condition{Type: migrationv1alpha1.ConditionReady, Status: metav1.ConditionFalse, Reason: migrationv1alpha1.ReasonPaused, ObservedGeneration: 3}
-	if isReadyRejectionOfNewerSpec(paused, existing) {
-		t.Fatal("isReadyRejectionOfNewerSpec(Paused) = true, want false")
 	}
 }

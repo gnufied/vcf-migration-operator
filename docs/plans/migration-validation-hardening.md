@@ -9,7 +9,7 @@ starting storage migration.
 This work can start from `main` at `b512bc6ce`. It needs the existing `Planning`
 state, `InfrastructurePrepared` and `StoragePlanned` conditions, and
 `status.startTime`. It does not depend on target worker preparation, CSI rollout
-checks, VolumeCopy, precopy, or `status.storageMigrationSelected` from
+checks, VolumeCopy, or precopy from
 [target preparation and precopy](../csi-migration-plan/02-target-preparation-and-precopy.md).
 The admission PR can merge first; rebase the storage execution branch afterward.
 
@@ -111,8 +111,7 @@ still tolerates a cleared mapping on objects admitted before this rule.
   recording the first start time. A pause or deletion can race with execution.
 - Keep live storage inventory, CSI, destination, and external-object checks;
   admission only knows the last recorded observations.
-- Keep compatibility for existing objects admitted before these rules, and
-  make recovery possible by returning an unstarted object to `Planning`.
+- An unstarted migration can return to `Planning` to generate a fresh plan.
 - Do not remove controller safeguards solely because the policy YAML exists:
   confirm source and OLM installation both enforce it.
 
@@ -143,12 +142,11 @@ still tolerates a cleared mapping on objects admitted before this rule.
 ## Compatibility and rollout
 
 VAP is GA in Kubernetes 1.30. Verify the supported OpenShift release's API
-availability and OLM packaging before release. Existing persisted objects are
-not retroactively rejected. Users with an unstarted storage migration already
-in `Running` can return to `Planning` and obtain a fresh plan.
+availability and OLM packaging before release. An unstarted storage migration
+in `Running` can return to `Planning` to generate a fresh plan.
 
-Keep the runtime guards during rollout. Installation of policy resources and
-their informer activation is not atomic with CRD/operator installation.
+Keep the runtime planning check for installations where the admission policy
+is not active yet. Policy activation is not atomic with CRD/operator installation.
 Admin access to `/status`, the policy, or its binding remains administrative
 authority; this validation is for normal migration spec updates.
 

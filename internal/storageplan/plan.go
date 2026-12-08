@@ -102,7 +102,7 @@ func (p *Plan) sourceFailureDomains(in Input) []configv1.VSpherePlatformFailureD
 	if platform == nil {
 		return nil
 	}
-	if !in.Migration.Status.StorageMigrationSelected {
+	if in.Migration.Status.StartTime == nil || !in.Migration.Spec.MigrateStorage {
 		return platform.FailureDomains
 	}
 	// During Running, MultiSiteConfigured adds the target domains to

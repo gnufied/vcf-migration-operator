@@ -2048,11 +2048,6 @@ spec:
                 description: startTime is when the migration started.
                 format: date-time
                 type: string
-              storageMigrationSelected:
-                description: |-
-                  storageMigrationSelected records that the operator selected the storage
-                  workflow when it set startTime. Later spec edits do not change that choice.
-                type: boolean
               workerMachineSetNames:
                 description: |-
                   workerMachineSetNames records the destination worker MachineSet names

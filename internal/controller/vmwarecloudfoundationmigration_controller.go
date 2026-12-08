@@ -284,11 +284,6 @@ func (r *VmwareCloudFoundationMigrationReconciler) runStateGuard(ctx context.Con
 
 	state := migration.Spec.State
 
-	if isMigrationResetAfterStart(migration) {
-		util.SetCondition(migration, migrationv1alpha1.ConditionReady, metav1.ConditionFalse, migrationv1alpha1.ReasonPlanningAfterStart, "To start migration; set spec.state to Running")
-		return true, r.updateStatus(ctx, migration, baseStatus)
-	}
-
 	if state != migrationv1alpha1.MigrationStateRunning && state != migrationv1alpha1.MigrationStatePlanning {
 		log.V(1).Info("migration not in Running state, skipping", "state", migration.Spec.State)
 
@@ -299,25 +294,11 @@ func (r *VmwareCloudFoundationMigrationReconciler) runStateGuard(ctx context.Con
 				r.Recorder.Eventf(migration, nil, "Normal", migrationv1alpha1.ReasonPaused, migrationv1alpha1.ReasonPaused, "%s", msg)
 			}
 		}
-		if err := r.updateStatus(ctx, migration, baseStatus); err != nil {
-			return true, err
-		}
-		return true, nil
-	}
-
-	if hasVMotionSelection(migration) && (migration.Spec.MigrateStorage || migration.Status.StorageMigrationSelected) {
-		const reason = migrationv1alpha1.ReasonStorageExecutionUnsupported
-		message := "Storage migration is not supported when cross-vCenter vMotion is selected"
-		if migration.Status.StorageMigrationSelected {
-			message = "Cannot switch to cross-vCenter vMotion after storage migration was selected; restore the previous node migration settings"
-		}
-		if util.SetCondition(migration, migrationv1alpha1.ConditionReady, metav1.ConditionFalse, reason, message) && r.Recorder != nil {
-			r.Recorder.Eventf(migration, nil, "Warning", reason, migrationv1alpha1.ConditionReady, "%s", message)
-		}
 		return true, r.updateStatus(ctx, migration, baseStatus)
 	}
 
-	if state == migrationv1alpha1.MigrationStateRunning && migration.Spec.MigrateStorage && migration.Status.StartTime == nil && !migration.Status.StorageMigrationSelected {
+	// The planning admission policy can be installed separately from the CRD.
+	if state == migrationv1alpha1.MigrationStateRunning && migration.Spec.MigrateStorage && migration.Status.StartTime == nil {
 		if !acceptStoragePlanning(migration) {
 			const reason = migrationv1alpha1.ReasonPlanningRequired
 			const message = "Set spec.state to Planning and wait for StoragePlanned=True before setting it to Running"
@@ -330,11 +311,12 @@ func (r *VmwareCloudFoundationMigrationReconciler) runStateGuard(ctx context.Con
 
 	if state == migrationv1alpha1.MigrationStatePlanning {
 		util.SetCondition(migration, migrationv1alpha1.ConditionReady, metav1.ConditionFalse, migrationv1alpha1.ReasonPlanning, "Running non-disruptive migration checks")
+		return false, nil
 	}
 
 	// Clear the planning or pause message when entering Running.
 	cond := apimeta.FindStatusCondition(migration.Status.Conditions, migrationv1alpha1.ConditionReady)
-	if state == migrationv1alpha1.MigrationStateRunning && cond != nil && isPlanningOrPausedReason(cond.Reason) {
+	if cond != nil && isPlanningOrPausedReason(cond.Reason) {
 		// A current-generation storage blocker stays until storage planning
 		// passes; resetting it here would flip Ready on every reconcile.
 		keepPlanBlocked := cond.Reason == migrationv1alpha1.ReasonPlanBlocked && cond.ObservedGeneration == migration.Generation
@@ -366,7 +348,7 @@ func acceptStoragePlanning(migration *migrationv1alpha1.VmwareCloudFoundationMig
 
 func isPlanningOrPausedReason(reason string) bool {
 	switch reason {
-	case migrationv1alpha1.ReasonPaused, migrationv1alpha1.ReasonPlanning, migrationv1alpha1.ReasonPlanningRequired, migrationv1alpha1.ReasonWaitingOnRunningAfterPlanning, migrationv1alpha1.ReasonPlanBlocked, migrationv1alpha1.ReasonPlanningAfterStart:
+	case migrationv1alpha1.ReasonPaused, migrationv1alpha1.ReasonPlanning, migrationv1alpha1.ReasonPlanningRequired, migrationv1alpha1.ReasonWaitingOnRunningAfterPlanning, migrationv1alpha1.ReasonPlanBlocked:
 		return true
 	default:
 		return false
@@ -388,15 +370,6 @@ func isConditionComplete(m *migrationv1alpha1.VmwareCloudFoundationMigration, co
 		return c.ObservedGeneration == m.Generation
 	}
 	return true
-}
-
-func isMigrationResetAfterStart(migration *migrationv1alpha1.VmwareCloudFoundationMigration) bool {
-	state := migration.Spec.State
-
-	if (state == migrationv1alpha1.MigrationStatePlanning || state == migrationv1alpha1.MigrationStatePending || state == "") && migration.Status.StartTime != nil {
-		return true
-	}
-	return false
 }
 
 // markMigrationStarted persists the first StartTime and records the
@@ -425,13 +398,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileWorkflow(ctx context
 	}
 	state := migration.Spec.State
 
-	switch {
-	case migration.Status.StorageMigrationSelected:
-		// Clearing the opt-in does not authorize compute migration.
-		if !migration.Spec.MigrateStorage {
-			return r.stopBeforeStorageExecution(ctx, migration, baseStatus)
-		}
-	case hasVMotionSelection(migration):
+	if hasVMotionSelection(migration) {
 		return r.reconcileVMotionWorkflow(ctx, migration, baseStatus, state)
 	}
 
@@ -458,9 +425,8 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileWorkflow(ctx context
 	r.seedReadyCondition(migration)
 	ctx = r.stateContext(ctx, migration, state)
 
-	storageWorkflowRequested := migration.Status.StorageMigrationSelected || migration.Spec.MigrateStorage
 	conditions := conditionOrder
-	if storageWorkflowRequested {
+	if migration.Spec.MigrateStorage {
 		conditions = storageConditionOrder
 	}
 	for _, condType := range conditions {
@@ -530,7 +496,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileWorkflow(ctx context
 		return result, nil
 	}
 
-	if storageWorkflowRequested {
+	if migration.Spec.MigrateStorage {
 		return r.stopBeforeStorageExecution(ctx, migration, baseStatus)
 	}
 
@@ -544,7 +510,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileWorkflow(ctx context
 }
 
 // beforeExecutionCondition stops at the end of Planning and requires a
-// persisted storage workflow choice before starting its infrastructure changes.
+// persisted start time before making infrastructure changes for storage migration.
 // It returns true when the caller should end this reconcile and return the
 // accompanying result and error. It returns false when the caller should
 // continue processing the current condition as usual.
@@ -558,25 +524,17 @@ func (r *VmwareCloudFoundationMigrationReconciler) beforeExecutionCondition(ctx 
 		return true, ctrl.Result{RequeueAfter: storage.PlanningResync}, r.updateStatus(ctx, migration, baseStatus)
 	}
 
-	if !migration.Status.StorageMigrationSelected && !migration.Spec.MigrateStorage {
-		return false, ctrl.Result{}, nil
-	}
-
-	if migration.Status.StartTime == nil && !migration.Status.StorageMigrationSelected {
+	if migration.Spec.MigrateStorage && migration.Status.StartTime == nil {
 		util.SetCondition(migration, migrationv1alpha1.ConditionReady, metav1.ConditionFalse, migrationv1alpha1.ReasonProgressing,
 			"Storage migration selected; preparing the destination and configuring both vCenters")
-		// A fresh reconcile must observe the recorded choice before mutation.
+		// A fresh reconcile must observe the recorded start time before mutation.
 		return true, ctrl.Result{}, r.markMigrationStarted(ctx, migration, baseStatus)
 	}
 
-	if migration.Status.StartTime == nil || !migration.Status.StorageMigrationSelected {
-		result, err := r.stopBeforeStorageExecution(ctx, migration, baseStatus)
-		return true, result, err
-	}
 	return false, ctrl.Result{}, nil
 }
 
-// stopBeforeStorageExecution stops before target worker creation and volume operations.
+// stopBeforeStorageExecution reports why storage execution cannot continue.
 func (r *VmwareCloudFoundationMigrationReconciler) stopBeforeStorageExecution(ctx context.Context, migration *migrationv1alpha1.VmwareCloudFoundationMigration, baseStatus migrationv1alpha1.VmwareCloudFoundationMigrationStatus) (ctrl.Result, error) {
 	r.StorageController.ForMigration(migration).BlockUnsupportedStorageMigration()
 	return ctrl.Result{RequeueAfter: storage.PlanningResync}, r.updateStatus(ctx, migration, baseStatus)
@@ -824,7 +782,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) ensureMultiSiteConfigured(ctx
 	log := klog.FromContext(ctx)
 	condType := migrationv1alpha1.ConditionMultiSiteConfigured
 
-	if migration.Status.StorageMigrationSelected {
+	if migration.Spec.MigrateStorage {
 		if _, err := r.StorageController.CheckStorageManagement(ctx, true); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -1890,8 +1848,8 @@ func mergeWorkerMachineSetNames(migration, latest *migrationv1alpha1.VmwareCloud
 	return changed
 }
 
-// mergeStartTime validates the execution boundary before recording the start time
-// and storage workflow choice together.
+// mergeStartTime validates the live spec and required planning conditions before
+// recording the start time. Once recorded, admission freezes the storage choice.
 func mergeStartTime(migration, latest *migrationv1alpha1.VmwareCloudFoundationMigration, baseStatus migrationv1alpha1.VmwareCloudFoundationMigrationStatus) (bool, error) {
 	if baseStatus.StartTime != nil || migration.Status.StartTime == nil {
 		return false, nil
@@ -1901,18 +1859,11 @@ func mergeStartTime(migration, latest *migrationv1alpha1.VmwareCloudFoundationMi
 		return false, fmt.Errorf("starting migration: spec or execution permission changed during planning; revalidating before disruption")
 	}
 	if latest.Status.StartTime != nil {
-		if migration.Spec.MigrateStorage != latest.Status.StorageMigrationSelected {
-			return false, fmt.Errorf("starting migration: the recorded workflow differs from the proposed workflow")
-		}
 		return false, nil
 	}
-	// VMotion records StartTime when its frozen planning flow begins and
-	// does not walk the legacy planning conditions.
-	if hasVMotionSelection(latest) {
-		if latest.Spec.MigrateStorage {
-			return false, fmt.Errorf("starting migration: storage migration is not supported with cross-vCenter vMotion")
-		}
-	} else {
+	// VMotion records StartTime when its frozen planning flow begins, without
+	// these conditions. The CRD excludes storage migration in that case.
+	if !hasVMotionSelection(latest) {
 		for _, condition := range []string{migrationv1alpha1.ConditionInfrastructurePrepared, migrationv1alpha1.ConditionStoragePlanned} {
 			if !isConditionComplete(latest, condition) {
 				return false, fmt.Errorf("starting migration: condition %s is not satisfied", condition)
@@ -1927,7 +1878,6 @@ func mergeStartTime(migration, latest *migrationv1alpha1.VmwareCloudFoundationMi
 		}
 	}
 	latest.Status.StartTime = migration.Status.StartTime
-	latest.Status.StorageMigrationSelected = latest.Spec.MigrateStorage
 	return true, nil
 }
 
@@ -1987,11 +1937,6 @@ func mergeStatusConditions(ctx context.Context, migration, latest *migrationv1al
 			}
 		}
 
-		// A newer spec rejected on a completed migration must stay visible.
-		if keepExistingSuccess && isReadyRejectionOfNewerSpec(cond, *existingCond) {
-			keepExistingSuccess = false
-		}
-
 		if keepExistingSuccess {
 			log.V(1).Info("keeping committed condition success over stale update", "condition", cond.Type)
 			continue
@@ -2011,7 +1956,7 @@ func canRefreshStorageCondition(latest *migrationv1alpha1.VmwareCloudFoundationM
 	if !isLiveStorageCondition(existing.Type) {
 		return false
 	}
-	if latest.Status.StartTime != nil && (!base.StorageMigrationSelected || !latest.Status.StorageMigrationSelected) {
+	if latest.Status.StartTime != nil && (base.StartTime == nil || !latest.Spec.MigrateStorage) {
 		return false
 	}
 
@@ -2020,25 +1965,6 @@ func canRefreshStorageCondition(latest *migrationv1alpha1.VmwareCloudFoundationM
 		return false
 	}
 	return !util.StatusConditionChanged(*previous, existing)
-}
-
-// isReadyRejectionOfNewerSpec reports whether cond rejects a spec generation
-// newer than the one that recorded existing Ready success. Such rejections
-// (Planning after start, or enabling storage after start) are not stale
-// failures and must replace the committed success.
-func isReadyRejectionOfNewerSpec(cond, existing metav1.Condition) bool {
-	if cond.Type != migrationv1alpha1.ConditionReady {
-		return false
-	}
-	if cond.ObservedGeneration <= existing.ObservedGeneration {
-		return false
-	}
-	switch cond.Reason {
-	case migrationv1alpha1.ReasonPlanningAfterStart, migrationv1alpha1.ReasonPlanningRequired, migrationv1alpha1.ReasonStorageExecutionUnsupported:
-		return true
-	default:
-		return false
-	}
 }
 
 // updateWorkloadProgress calculates and populates migration.Status.Progress with

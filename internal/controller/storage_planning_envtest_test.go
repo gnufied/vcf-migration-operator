@@ -150,7 +150,6 @@ var _ = Describe("Storage planning against the API server", func() {
 						Expect(expectStatusCondition(vcfClusterObject, migrationv1alpha1.ConditionReady)).To(HaveField("Reason", migrationv1alpha1.ReasonProgressing))
 						Expect(apimeta.FindStatusCondition(vcfClusterObject.Status.Conditions, migrationv1alpha1.ConditionDestinationInitialized)).To(BeNil())
 						Expect(vcfClusterObject.Status.StartTime).NotTo(BeNil())
-						Expect(vcfClusterObject.Status.StorageMigrationSelected).To(BeTrue())
 						Expect(getStorageWorkloadMigration(planKey).ResourceVersion).To(Equal(planVersion))
 					})
 
@@ -179,7 +178,6 @@ var _ = Describe("Storage planning against the API server", func() {
 							HaveField("SourcePVC.UID", types.UID("replacement-pvc-uid")),
 						))
 						Expect(vcfClusterObject.Status.StartTime).NotTo(BeNil())
-						Expect(vcfClusterObject.Status.StorageMigrationSelected).To(BeTrue())
 					})
 				})
 			})

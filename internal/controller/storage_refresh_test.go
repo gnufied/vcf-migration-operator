@@ -89,8 +89,8 @@ func TestRunningRecoversFromTemporaryFailures(t *testing.T) {
 	recovered := reconcilePlan(t, r, m)
 	requirePlanCondition(t, recovered, migrationv1alpha1.ConditionStoragePlanned, migrationv1alpha1.ReasonCompleted, metav1.ConditionTrue)
 	requirePlanCondition(t, recovered, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonProgressing, metav1.ConditionFalse)
-	if recovered.Status.StartTime == nil || !recovered.Status.StorageMigrationSelected {
-		t.Fatal("recovered migration did not record the storage workflow")
+	if recovered.Status.StartTime == nil {
+		t.Fatal("recovered migration did not record the start time")
 	}
 
 	addPlannedVolume(t, r, "late")
@@ -98,7 +98,7 @@ func TestRunningRecoversFromTemporaryFailures(t *testing.T) {
 	refreshed := reconcilePlan(t, r, recovered)
 	requirePlanCondition(t, refreshed, migrationv1alpha1.ConditionStoragePlanned, migrationv1alpha1.ReasonPlanBlocked, metav1.ConditionFalse)
 	requirePlanCondition(t, refreshed, migrationv1alpha1.ConditionReady, migrationv1alpha1.ReasonPlanBlocked, metav1.ConditionFalse)
-	if !refreshed.Status.StorageMigrationSelected || !refreshed.Status.StartTime.Equal(recovered.Status.StartTime) || len(listStoragePlans(t, r)) != 2 {
+	if !refreshed.Status.StartTime.Equal(recovered.Status.StartTime) || len(listStoragePlans(t, r)) != 2 {
 		t.Fatal("live storage refresh did not preserve the start or discover the new namespace")
 	}
 }
