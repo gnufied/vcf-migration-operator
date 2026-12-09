@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	configv1 "github.com/openshift/api/config/v1"
+	machinev1beta1 "github.com/openshift/api/machine/v1beta1"
 	configfake "github.com/openshift/client-go/config/clientset/versioned/fake"
 	machinefake "github.com/openshift/client-go/machine/clientset/versioned/fake"
 	corev1 "k8s.io/api/core/v1"
@@ -134,7 +135,7 @@ func planningFixture(t interface {
 // newFixtureStorageController wires a storage controller to r's clients with
 // target vCenter reads served by reader.
 func newFixtureStorageController(r *VmwareCloudFoundationMigrationReconciler, reader storage.TargetReader) *storage.StorageController {
-	s := storage.NewStorageController(r.Client, r.APIReader, r.KubeClient, r.ConfigClient, r.DynamicClient, r.Recorder)
+	s := storage.NewStorageController(r.Client, r.APIReader, r.KubeClient, r.ConfigClient, r.MachineClient, r.DynamicClient, r.Recorder)
 	s.TargetReader = reader
 	return s
 }
@@ -636,6 +637,14 @@ func (f *fakeStorageMigration) BlockUnsupportedStorageMigration() bool {
 func (f *fakeStorageMigration) ShouldRefreshPlan() bool {
 	f.refreshCalls++
 	return f.refresh
+}
+
+func (f *fakeStorageMigration) EnsureWorkerSites(context.Context, string) (bool, error) {
+	panic("unexpected worker preparation")
+}
+
+func (f *fakeStorageMigration) FencedWorkerTemplate(context.Context, *machinev1beta1.MachineSet) (*machinev1beta1.MachineSet, error) {
+	panic("unexpected worker template preparation")
 }
 
 func (f *fakeStorageController) CheckStorageManagement(context.Context, bool) (string, error) {

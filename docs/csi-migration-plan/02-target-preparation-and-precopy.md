@@ -62,6 +62,16 @@ compute path.
    For example, apply a dedicated taint in the target MachineSet template
    and verify affected workloads do not tolerate it. Do not rely on source
    PV node affinity where it is absent or change namespace selectors.
+   The worker preparation code uses a kubelet configuration drop-in on
+   OpenShift 4.21 or later so the taint is present at Node registration.
+   Machine API applies template taints after registration. The reconcile
+   checks admitted Pods for tolerations, including broad `Exists` tolerations.
+   `NoSchedule` also affects Pods that do not mount volumes. Before enabling
+   worker preparation, verify that required OpenShift components can roll
+   out and become ready on newly registered target workers with the fence
+   still present, including the node networking and vSphere CSI components.
+   Also verify that scheduling policy covers new tolerations and direct
+   bindings between reconciles.
 3. Publish a proposed `TargetCapacityReady` condition: for every planned
    target failure domain there is a Ready, schedulable target worker with
    matching site, region/zone, CSI registration and advertised topology
@@ -320,10 +330,10 @@ for an unrecoverable conflict.
   configuration containing both vCenters. Recheck whenever the storage
   workflow reaches this condition, even after it was `True`. Real-cluster
   attach and remount tests remain in the precopy and handoff checklist.
-- [ ] Label and verify Nodes and MachineSet templates by vCenter. Establish
-  the scheduling fence before target workers can accept affected source
-  workloads, and verify it on replacement. Test conflicting site ownership
-  and workloads with broad tolerations.
+- [x] Implement site labeling and verification by vCenter in shared worker
+  preparation. Add a registration taint and verify the fence on replacement.
+  Test conflicting site ownership and workloads with broad tolerations.
+  The storage execution guard still stops before invoking worker preparation.
 - [ ] Publish and recheck `TargetCapacityReady` for every planned target
   failure domain. Test cordoned Nodes, stale labels, missing CSI topology,
   and an unavailable provisioner. Check receiver scheduling separately;

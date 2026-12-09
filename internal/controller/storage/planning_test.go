@@ -129,7 +129,7 @@ func storageFixture(t *testing.T) (*StorageController, *migrationv1alpha1.Vmware
 			"spec":       map[string]interface{}{"managementState": "Managed"},
 		},
 	})
-	s := NewStorageController(c, nil, kubeClient, configClient, dynClient, events.NewFakeRecorder(100))
+	s := NewStorageController(c, nil, kubeClient, configClient, nil, dynClient, events.NewFakeRecorder(100))
 	s.TargetReader = &fakeTargetReader{freeSpace: 1 << 50}
 	s.migration = m
 	return s, m

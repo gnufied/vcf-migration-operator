@@ -162,6 +162,14 @@ spec:
           - ""
           resources:
           - nodes
+          verbs:
+          - get
+          - list
+          - update
+          - watch
+        - apiGroups:
+          - ""
+          resources:
           - persistentvolumeclaims
           - persistentvolumes
           verbs:

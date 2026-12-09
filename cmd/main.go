@@ -244,6 +244,7 @@ func main() {
 		mgr.GetAPIReader(),
 		kubeClient,
 		cfgClient,
+		machClient,
 		dynClient,
 		recorder,
 	)

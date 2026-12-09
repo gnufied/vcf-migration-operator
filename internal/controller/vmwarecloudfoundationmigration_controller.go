@@ -891,6 +891,9 @@ func (r *VmwareCloudFoundationMigrationReconciler) ensureMultiSiteConfigured(ctx
 // cluster state (what exists and is ready) so the controller is idempotent
 // and safe to restart at any step.
 func (r *VmwareCloudFoundationMigrationReconciler) ensureWorkloadMigrated(ctx context.Context, migration *migrationv1alpha1.VmwareCloudFoundationMigration) (ctrl.Result, error) {
+	if migration.Spec.MigrateStorage {
+		return ctrl.Result{}, fmt.Errorf("compute workload migration cannot run while storage migration is selected")
+	}
 	machineMgr := openshift.NewMachineManager(r.KubeClient, r.MachineClient, r.DynamicClient)
 	ready, result, err := r.ensureTargetWorkersReady(ctx, migration, machineMgr, migrationv1alpha1.ConditionWorkloadMigrated)
 	if err != nil || !ready {
@@ -997,6 +1000,19 @@ func (r *VmwareCloudFoundationMigrationReconciler) ensureTargetWorkersReady(
 	// a configured destination.
 	if isConfiguredDestination(migration, sourceServer) {
 		return false, ctrl.Result{}, fmt.Errorf("refusing to migrate workers from %q: server is a configured destination failure domain", sourceServer)
+	}
+
+	if migration.Spec.MigrateStorage {
+		ctx = r.stateContext(ctx, migration, migrationv1alpha1.MigrationStateRunning)
+		sitesVerified, err := r.StorageController.ForMigration(migration).EnsureWorkerSites(ctx, sourceServer)
+		if err != nil {
+			return false, ctrl.Result{}, err
+		}
+		if !sitesVerified {
+			util.SetCondition(migration, progressCondition, metav1.ConditionFalse, migrationv1alpha1.ReasonProgressing,
+				"Waiting for target Machines to link to their fenced Nodes")
+			return false, ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		}
 	}
 
 	r.updateWorkloadProgress(ctx, migration, machineMgr, infraID, sourceServer)
@@ -2549,7 +2565,14 @@ func (r *VmwareCloudFoundationMigrationReconciler) createMappedWorkerMachineSets
 			if recovery && replicas == 0 {
 				return ctrl.Result{}, fmt.Errorf("recreating destination MachineSet %q: source MachineSet %q is already scaled to zero, restore the destination MachineSet before retrying", msName, sourceMS.Name)
 			}
-			if _, err := machineMgr.CreateWorkerMachineSet(ctx, msName, replicas, fd, sourceMS, infraID); err != nil {
+			template := sourceMS
+			if migration.Spec.MigrateStorage {
+				template, err = r.StorageController.ForMigration(migration).FencedWorkerTemplate(ctx, sourceMS)
+				if err != nil {
+					return ctrl.Result{}, err
+				}
+			}
+			if _, err := machineMgr.CreateWorkerMachineSet(ctx, msName, replicas, fd, template, infraID); err != nil {
 				return ctrl.Result{}, fmt.Errorf("creating worker MachineSet %q: %w", msName, err)
 			}
 			if !recovery {

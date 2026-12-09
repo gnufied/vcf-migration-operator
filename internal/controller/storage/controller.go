@@ -3,7 +3,9 @@ package storage
 import (
 	"context"
 
+	machinev1beta1 "github.com/openshift/api/machine/v1beta1"
 	configclient "github.com/openshift/client-go/config/clientset/versioned"
+	machineclient "github.com/openshift/client-go/machine/clientset/versioned"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
@@ -50,6 +52,13 @@ type MigrationController interface {
 	// ShouldRefreshPlan reports whether storage planning should re-run because
 	// inventory may have changed.
 	ShouldRefreshPlan() bool
+
+	// EnsureWorkerSites labels source workers and verifies the target scheduling fence.
+	EnsureWorkerSites(ctx context.Context, sourceServer string) (bool, error)
+
+	// FencedWorkerTemplate prepares the MachineSet template used to create target
+	// workers with the registration taint already in place.
+	FencedWorkerTemplate(ctx context.Context, source *machinev1beta1.MachineSet) (*machinev1beta1.MachineSet, error)
 }
 
 // StorageController manages storage migration planning and workload migration
@@ -60,6 +69,7 @@ type StorageController struct {
 	APIReader     client.Reader
 	KubeClient    kubernetes.Interface
 	ConfigClient  configclient.Interface
+	MachineClient machineclient.Interface
 	DynamicClient dynamic.Interface
 	Recorder      events.EventRecorder
 	// TargetReader reads target datastores and storage policies for planning.
@@ -77,6 +87,7 @@ func NewStorageController(
 	apiReader client.Reader,
 	kubeClient kubernetes.Interface,
 	configClient configclient.Interface,
+	machineClient machineclient.Interface,
 	dynamicClient dynamic.Interface,
 	recorder events.EventRecorder,
 ) *StorageController {
@@ -85,6 +96,7 @@ func NewStorageController(
 		APIReader:     apiReader,
 		KubeClient:    kubeClient,
 		ConfigClient:  configClient,
+		MachineClient: machineClient,
 		DynamicClient: dynamicClient,
 		Recorder:      recorder,
 	}
