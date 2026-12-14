@@ -121,17 +121,21 @@ var infrastructureConditionOrder = []string{
 	migrationv1alpha1.ConditionMultiSiteConfigured,
 }
 
-// conditionOrder is the full sequence for compute-only migrations.
-var conditionOrder = slices.Concat(infrastructureConditionOrder, []string{
+var rolloutConditionOrder = []string{
 	migrationv1alpha1.ConditionWorkloadMigrated,
 	migrationv1alpha1.ConditionSourceCleaned,
 	migrationv1alpha1.ConditionReady,
-})
+}
+
+// conditionOrder is the full sequence for compute-only migrations.
+var conditionOrder = slices.Concat(infrastructureConditionOrder, rolloutConditionOrder)
 
 // storageConditionOrder stops after verifying CSI for both vCenters.
 var storageConditionOrder = slices.Concat(infrastructureConditionOrder, []string{
 	migrationv1alpha1.ConditionStorageCSIReady,
 })
+
+var labStorageConditionOrder = slices.Concat(storageConditionOrder, rolloutConditionOrder)
 
 const reasonWaitingForVSpherePods = "WaitingForVSpherePods"
 
@@ -402,6 +406,12 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileWorkflow(ctx context
 		return r.reconcileVMotionWorkflow(ctx, migration, baseStatus, state)
 	}
 
+	if labWorkerFencing && migration.Spec.MigrateStorage && state == migrationv1alpha1.MigrationStateRunning {
+		if complete, err := isCompletionRecordedForSpec(migration); complete || err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
 	storageCtrl := r.StorageController.ForMigration(migration)
 	// Walk conditions in order; execute work for the first non-True condition.
 	type conditionHandler func(context.Context, *migrationv1alpha1.VmwareCloudFoundationMigration) (ctrl.Result, error)
@@ -425,24 +435,12 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileWorkflow(ctx context
 	r.seedReadyCondition(migration)
 	ctx = r.stateContext(ctx, migration, state)
 
-	conditions := conditionOrder
-	if migration.Spec.MigrateStorage {
-		conditions = storageConditionOrder
-	}
-	for _, condType := range conditions {
+	for _, condType := range workflowConditions(migration) {
 		if stop, result, err := r.beforeExecutionCondition(ctx, migration, baseStatus, condType); stop {
 			return result, err
 		}
 
-		skipCondition := isConditionComplete(migration, condType)
-		switch condType {
-		case migrationv1alpha1.ConditionStoragePlanned:
-			skipCondition = !storageCtrl.ShouldRefreshPlan() && skipCondition
-		case migrationv1alpha1.ConditionStorageCSIReady:
-			// The CSI configuration and controller rollout can change at any time.
-			skipCondition = false
-		}
-		if skipCondition {
+		if shouldSkipCondition(migration, storageCtrl, condType) {
 			continue
 		}
 
@@ -496,8 +494,8 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileWorkflow(ctx context
 		return result, nil
 	}
 
-	if migration.Spec.MigrateStorage {
-		return r.stopBeforeStorageExecution(ctx, migration, baseStatus)
+	if migration.Spec.MigrateStorage && !labWorkerFencing {
+		return r.reconcileStorageExecution(ctx, migration, baseStatus)
 	}
 
 	// All conditions True: migration complete.
@@ -507,6 +505,36 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileWorkflow(ctx context
 	}
 	log.Info("migration complete")
 	return ctrl.Result{}, nil
+}
+
+func workflowConditions(migration *migrationv1alpha1.VmwareCloudFoundationMigration) []string {
+	if !migration.Spec.MigrateStorage {
+		return conditionOrder
+	}
+	if labWorkerFencing {
+		return labStorageConditionOrder
+	}
+	return storageConditionOrder
+}
+
+func shouldSkipCondition(migration *migrationv1alpha1.VmwareCloudFoundationMigration, storageCtrl storage.MigrationController, condition string) bool {
+	switch condition {
+	case migrationv1alpha1.ConditionStoragePlanned:
+		return !storageCtrl.ShouldRefreshPlan() && isConditionComplete(migration, condition)
+	case migrationv1alpha1.ConditionStorageCSIReady:
+		// Cleanup removes the source vCenter. Wait until cleanup finishes
+		// before requiring the driver to roll out its target-only config.
+		return labWorkerFencing &&
+			isConditionComplete(migration, migrationv1alpha1.ConditionWorkloadMigrated) &&
+			!isConditionComplete(migration, migrationv1alpha1.ConditionSourceCleaned)
+	default:
+		return isConditionComplete(migration, condition)
+	}
+}
+
+func (r *VmwareCloudFoundationMigrationReconciler) reconcileStorageExecution(ctx context.Context, migration *migrationv1alpha1.VmwareCloudFoundationMigration, baseStatus migrationv1alpha1.VmwareCloudFoundationMigrationStatus) (ctrl.Result, error) {
+	r.StorageController.ForMigration(migration).BlockUnsupportedStorageMigration()
+	return ctrl.Result{RequeueAfter: storage.PlanningResync}, r.updateStatus(ctx, migration, baseStatus)
 }
 
 // beforeExecutionCondition stops at the end of Planning and requires a
@@ -531,13 +559,29 @@ func (r *VmwareCloudFoundationMigrationReconciler) beforeExecutionCondition(ctx 
 		return true, ctrl.Result{}, r.markMigrationStarted(ctx, migration, baseStatus)
 	}
 
-	return false, ctrl.Result{}, nil
-}
+	// Check inventory once per reconcile before any of the rollout handlers,
+	// including when WorkloadMigrated is already True and cleanup will run.
+	if labWorkerFencing && migration.Spec.MigrateStorage && condition == migrationv1alpha1.ConditionWorkloadMigrated {
+		blocker, err := r.labVolumeBlocker(ctx)
+		if err != nil {
+			return true, ctrl.Result{}, err
+		}
+		if blocker != "" {
+			const reason = migrationv1alpha1.ReasonStorageExecutionUnsupported
+			if util.SetCondition(migration, migrationv1alpha1.ConditionReady, metav1.ConditionFalse, reason, blocker) && r.Recorder != nil {
+				r.Recorder.Eventf(migration, nil, "Warning", reason, migrationv1alpha1.ConditionReady, "%s", blocker)
+			}
+			return true, ctrl.Result{RequeueAfter: storage.PlanningResync}, r.updateStatus(ctx, migration, baseStatus)
+		}
+		if ready := apimeta.FindStatusCondition(migration.Status.Conditions, migrationv1alpha1.ConditionReady); ready != nil {
+			switch ready.Reason {
+			case migrationv1alpha1.ReasonStorageExecutionUnsupported, reasonWaitingForCSI:
+				util.SetReadyRunning(migration, r.Recorder)
+			}
+		}
+	}
 
-// stopBeforeStorageExecution reports why storage execution cannot continue.
-func (r *VmwareCloudFoundationMigrationReconciler) stopBeforeStorageExecution(ctx context.Context, migration *migrationv1alpha1.VmwareCloudFoundationMigration, baseStatus migrationv1alpha1.VmwareCloudFoundationMigrationStatus) (ctrl.Result, error) {
-	r.StorageController.ForMigration(migration).BlockUnsupportedStorageMigration()
-	return ctrl.Result{RequeueAfter: storage.PlanningResync}, r.updateStatus(ctx, migration, baseStatus)
+	return false, ctrl.Result{}, nil
 }
 
 // ensureInfrastructurePrepared validates preflight checks and selects the
@@ -891,13 +935,19 @@ func (r *VmwareCloudFoundationMigrationReconciler) ensureMultiSiteConfigured(ctx
 // cluster state (what exists and is ready) so the controller is idempotent
 // and safe to restart at any step.
 func (r *VmwareCloudFoundationMigrationReconciler) ensureWorkloadMigrated(ctx context.Context, migration *migrationv1alpha1.VmwareCloudFoundationMigration) (ctrl.Result, error) {
-	if migration.Spec.MigrateStorage {
+	if migration.Spec.MigrateStorage && !labWorkerFencing {
 		return ctrl.Result{}, fmt.Errorf("compute workload migration cannot run while storage migration is selected")
 	}
 	machineMgr := openshift.NewMachineManager(r.KubeClient, r.MachineClient, r.DynamicClient)
 	ready, result, err := r.ensureTargetWorkersReady(ctx, migration, machineMgr, migrationv1alpha1.ConditionWorkloadMigrated)
 	if err != nil || !ready {
 		return result, err
+	}
+
+	if labWorkerFencing && migration.Spec.MigrateStorage && migration.Status.Progress.Workers.TargetNodesReady == 0 {
+		util.SetCondition(migration, migrationv1alpha1.ConditionWorkloadMigrated, metav1.ConditionFalse, migrationv1alpha1.ReasonProgressing,
+			"Lab worker fencing requires at least one target worker; check that a mapped source MachineSet has replicas")
+		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 
 	// Once target workers are ready and the CPMS already targets the target failure
@@ -1593,6 +1643,19 @@ func (r *VmwareCloudFoundationMigrationReconciler) ensureReady(ctx context.Conte
 	r.lastReadyStabilityCheck = time.Now()
 
 	util.SetCondition(migration, condType, metav1.ConditionFalse, migrationv1alpha1.ReasonProgressing, "Verifying final cluster state")
+
+	if labWorkerFencing && migration.Spec.MigrateStorage {
+		sitesVerified, err := r.StorageController.ForMigration(migration).EnsureWorkerSites(ctx, migration.Status.SourceVCenter)
+		if err != nil {
+			r.resetReadyStability()
+			return ctrl.Result{}, err
+		}
+		if !sitesVerified {
+			r.resetReadyStability()
+			util.SetCondition(migration, condType, metav1.ConditionFalse, migrationv1alpha1.ReasonProgressing, "Waiting for target Machines to link to their fenced Nodes")
+			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		}
+	}
 
 	// Check all operators stable.
 	opMgr := openshift.NewOperatorManager(r.ConfigClient)

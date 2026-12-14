@@ -39,7 +39,8 @@ if ! command -v "$opm" >/dev/null; then
     "$make_command" opm LOCALBIN="$localbin" OPM="$opm"
 fi
 
-"${container_tool[@]}" build -t "$operator_image" .
+# "${container_tool[@]}" build -t "$operator_image" .
+"${container_tool[@]}" build --build-arg "GO_BUILD_TAGS=${GO_BUILD_TAGS:-}" -t "$operator_image" .
 "${container_tool[@]}" push "$operator_image"
 
 workdir=$(mktemp -d)

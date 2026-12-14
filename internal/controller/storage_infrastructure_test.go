@@ -186,12 +186,17 @@ func storageCSIVCenterConfig(server string) string {
 	return fmt.Sprintf("[VirtualCenter %q]\nuser = \"user\"\npassword = \"password\"\n", server)
 }
 
-func installStorageCSIDriverFixture(t *testing.T, r *VmwareCloudFoundationMigrationReconciler, source, target string) {
+func installStorageCSIDriverFixture(t *testing.T, r *VmwareCloudFoundationMigrationReconciler, servers ...string) {
 	t.Helper()
 	ctx := context.Background()
+	var config strings.Builder
+	config.WriteString("[Global]\ncluster-id = \"infra\"\n\n")
+	for _, server := range servers {
+		config.WriteString(storageCSIVCenterConfig(server))
+	}
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: csiDriverNamespace, Name: csiConfigSecret},
-		Data:       map[string][]byte{"cloud.conf": []byte("[Global]\ncluster-id = \"infra\"\n\n" + storageCSIVCenterConfig(source) + storageCSIVCenterConfig(target))},
+		Data:       map[string][]byte{"cloud.conf": []byte(config.String())},
 	}
 	if _, err := r.KubeClient.CoreV1().Secrets(secret.Namespace).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)

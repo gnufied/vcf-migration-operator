@@ -34,11 +34,12 @@ const (
 	reasonWaitingForCSI = "WaitingForStorageCSI"
 )
 
-// ensureStorageCSIReady checks that the CSI Operator has configured both sides
-// and the driver has rolled out that configuration.
+// ensureStorageCSIReady checks that the CSI Operator has configured the required
+// vCenters and the driver has rolled out that configuration.
 func (r *VmwareCloudFoundationMigrationReconciler) ensureStorageCSIReady(ctx context.Context, migration *migrationv1alpha1.VmwareCloudFoundationMigration) (ctrl.Result, error) {
 	const condition = migrationv1alpha1.ConditionStorageCSIReady
-	waiting, err := r.checkStorageCSI(ctx, migration)
+	sourceCleaned := labWorkerFencing && isConditionComplete(migration, migrationv1alpha1.ConditionSourceCleaned)
+	waiting, err := r.checkStorageCSI(ctx, migration, sourceCleaned)
 	if err != nil {
 		util.SetCondition(migration, migrationv1alpha1.ConditionReady, metav1.ConditionFalse, reasonWaitingForCSI, err.Error())
 		return ctrl.Result{}, err
@@ -48,14 +49,17 @@ func (r *VmwareCloudFoundationMigrationReconciler) ensureStorageCSIReady(ctx con
 		util.SetCondition(migration, migrationv1alpha1.ConditionReady, metav1.ConditionFalse, reasonWaitingForCSI, waiting)
 		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
-	const message = "The vSphere CSI controller has rolled out the source and target vCenter configuration"
+	message := "The vSphere CSI controller has rolled out the source and target vCenter configuration"
+	if sourceCleaned {
+		message = "The vSphere CSI controller has rolled out the target-only vCenter configuration"
+	}
 	if util.SetCondition(migration, condition, metav1.ConditionTrue, migrationv1alpha1.ReasonCompleted, message) && r.Recorder != nil {
 		r.Recorder.Eventf(migration, nil, "Normal", condition, condition, "%s", message)
 	}
 	return ctrl.Result{}, nil
 }
 
-func (r *VmwareCloudFoundationMigrationReconciler) checkStorageCSI(ctx context.Context, migration *migrationv1alpha1.VmwareCloudFoundationMigration) (string, error) {
+func (r *VmwareCloudFoundationMigrationReconciler) checkStorageCSI(ctx context.Context, migration *migrationv1alpha1.VmwareCloudFoundationMigration, sourceCleaned bool) (string, error) {
 	driverObject, err := r.DynamicClient.Resource(storage.ClusterCSIDriverGVR).Get(ctx, vsphereCSIDriverName, metav1.GetOptions{})
 	if err != nil {
 		return "", fmt.Errorf("reading vSphere ClusterCSIDriver: %w", err)
@@ -92,11 +96,14 @@ func (r *VmwareCloudFoundationMigrationReconciler) checkStorageCSI(ctx context.C
 	if platform == nil {
 		return "Waiting for vSphere configuration in Infrastructure", nil
 	}
-	source, err := sourceVCenterServer(platform.FailureDomains, migration.Status.FailureDomainMappings)
-	if err != nil {
-		return "", err
+	var servers []string
+	if !sourceCleaned {
+		source, err := sourceVCenterServer(platform.FailureDomains, migration.Status.FailureDomainMappings)
+		if err != nil {
+			return "", err
+		}
+		servers = append(servers, source)
 	}
-	servers := []string{source}
 	for _, fd := range migration.Spec.FailureDomains {
 		if !slices.Contains(servers, fd.Server) {
 			servers = append(servers, fd.Server)
@@ -108,10 +115,10 @@ func (r *VmwareCloudFoundationMigrationReconciler) checkStorageCSI(ctx context.C
 		}
 	}
 
-	return r.checkStorageCSIDriverConfig(ctx, servers)
+	return r.checkStorageCSIDriverConfig(ctx, servers, sourceCleaned)
 }
 
-func (r *VmwareCloudFoundationMigrationReconciler) checkStorageCSIDriverConfig(ctx context.Context, servers []string) (string, error) {
+func (r *VmwareCloudFoundationMigrationReconciler) checkStorageCSIDriverConfig(ctx context.Context, servers []string, sourceCleaned bool) (string, error) {
 	secret, err := r.KubeClient.CoreV1().Secrets(csiDriverNamespace).Get(ctx, csiConfigSecret, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return "Waiting for the CSI Operator to render the vSphere driver configuration", nil
@@ -132,6 +139,9 @@ func (r *VmwareCloudFoundationMigrationReconciler) checkStorageCSIDriverConfig(c
 		if vc == nil || vc.User == "" || vc.Password == "" {
 			return fmt.Sprintf("Waiting for vCenter %q in the rendered CSI configuration", server), nil
 		}
+	}
+	if sourceCleaned && len(config.VirtualCenter) != len(servers) {
+		return "Waiting for only target vCenters in the rendered CSI configuration", nil
 	}
 
 	return r.checkStorageCSIControllerRollout(ctx, secret)
@@ -162,5 +172,5 @@ func (r *VmwareCloudFoundationMigrationReconciler) checkStorageCSIControllerRoll
 			return "", nil
 		}
 	}
-	return "Waiting for the vSphere CSI controller to roll out the configuration for both vCenters", nil
+	return "Waiting for the vSphere CSI controller to roll out the rendered vCenter configuration", nil
 }

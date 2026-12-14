@@ -23,7 +23,8 @@ COPY assets/ assets/
 # Build
 # CGO_ENABLED=1 and -a are required for GOEXPERIMENT=strictfipsruntime: the toolchain must
 # build the standard library (not reuse the preinstalled archives) so crypto goes through OpenSSL.
-RUN CGO_ENABLED=1 GOOS=linux go build -a -p=4 -o manager cmd/main.go
+ARG GO_BUILD_TAGS=""
+RUN CGO_ENABLED=1 GOOS=linux go build -tags="${GO_BUILD_TAGS}" -a -p=4 -o manager cmd/main.go
 
 
 # Use ubi-minimal as base image: it ships libcrypto, which the FIPS-enabled binary links at runtime.

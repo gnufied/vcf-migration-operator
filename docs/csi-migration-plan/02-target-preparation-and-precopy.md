@@ -4,9 +4,10 @@
 requires successful `Planning`, then refreshes namespace storage plans in
 `Running`. When they have no blockers, it records `status.startTime`,
 initializes the destination and configures both vCenters. It checks the CSI
-Operator status, rendered driver configuration, and controller rollout, then
-stops at `StorageExecutionUnsupported` before creating target workers. For
-migrations that provision replacement nodes, this plan covers target worker preparation through
+Operator status, rendered driver configuration, and controller rollout. The
+standard build then stops at `StorageExecutionUnsupported` before creating
+target workers. For migrations that provision replacement nodes, this plan
+covers target worker preparation through
 `StorageWorkloadMigration.status.phase: AwaitingQuiesce` in each planned
 namespace. At that handoff, every volume has a verified target and either a
 completed seed copy or a recorded reason to skip it. **The original PVC is
@@ -33,6 +34,36 @@ until target preparation, precopy, and the stop at `AwaitingQuiesce` are ready.
 When `spec.migrateStorage` is false, the operator follows the compute-only
 path. Admission rejects enabling storage migration together with cross-vCenter
 vMotion.
+
+The [worker fencing lab](#worker-fencing-lab) uses a separate build to check
+the full OpenShift migration with fenced target workers and no CSI volumes.
+
+### Source vCenter topology before adding the target
+
+In the [two-vCenter lab attempt](../../PHASE-02-CSI-MIGRATION-FOLLOW-UP.md),
+CSI failed to initialize after the second vCenter was added. The destination
+tags were correct, but the source nodes could not resolve `openshift-region`
+and `openshift-zone`. Check source topology even when Planning finds no PVCs:
+CSI initializes topology before servicing volume requests.
+
+During `Planning`, use the CSI vCenter identity to verify that the source
+nodes' inventory resolves to the expected values for the categories the
+two-vCenter configuration will use, including defaults.
+
+- **Non-zonal source:** The required tags may be absent. If the effective CSI
+  configuration uses `openshift-region` and `openshift-zone`, have the
+  administrator attach the expected region to the source datacenter and the
+  expected zone to the source compute cluster before proceeding. The lab
+  used `default/default` because that was its declared source failure
+  domain; use the values for the actual source.
+- **Zonal source:** Reuse existing tags when they match the source failure
+  domains and CSI can read them. A healthy single-vCenter driver alone
+  does not prove that the categories used after the transition resolve
+  correctly. Report missing, mismatched, or unreadable tags as blockers.
+
+Keep Planning read-only and report the affected vCenter, inventory object,
+and expected category and value. Recheck immediately before applying the
+two-vCenter configuration in `Running`, and stop if the tags no longer match.
 
 ## 2. Create target capacity without retiring source workers
 
@@ -96,6 +127,59 @@ Before precopy, revalidate the namespace's live PVCs, bindings, and eligibility.
 A blocker pauses that namespace; other namespaces can continue. A blocked
 SWM prevents source worker drain and deletion until the blocker clears.
 New discoveries must preserve existing copy and cutover checkpoints.
+
+### Worker fencing lab
+
+Use a disposable OpenShift 4.21 or later vSphere cluster with the vSphere
+`ClusterCSIDriver` in `Managed` state, no CSI PVs or PVCs, and at least one
+mapped source worker MachineSet with nonzero replicas. Keep the inventory
+empty of CSI volumes throughout the test.
+
+Build a separate image from the repository root:
+
+```sh
+podman build --build-arg GO_BUILD_TAGS=lab_worker_fencing \
+  -t localhost/vcf-migration-operator:lab-worker-fencing-full-rollout .
+```
+
+Use that image for the lab operator and start from a
+[replacement-node migration spec](../user/spec-examples.md) with
+`spec.migrateStorage: true` and `spec.state: Planning`. Set the state to
+`Running` once `Ready` reports `WaitingOnRunningAfterPlanning`. After
+`StorageCSIReady=True`, the lab build checks live inventory and creates
+fenced target workers using the mapped source replicas. With the fence still
+present, it runs the normal control-plane rollout, drains and removes source
+workers, and cleans up the source vCenter. It waits for CSI to roll out the
+target-only configuration and for the normal cluster stability checks before
+setting `Ready=True`. The lab does not remove the taint, including after
+completion.
+
+Start watching Nodes before setting `Running` so you can confirm the taint is
+present on the first `ADDED` event for each target Node:
+
+```sh
+oc get nodes --watch-only --output-watch-events -o json |
+  jq --unbuffered -c '{event: .type, node: .object.metadata.name, taints: .object.spec.taints}'
+```
+
+- Verify that each target Node retains
+  `migration.openshift.io/storage-target=<migration-uid>:NoSchedule`.
+- On each target Node, use `oc get pods -A --field-selector spec.nodeName=<node>`
+  to check the node networking and vSphere CSI Pods. Confirm the CSI driver
+  is registered with `oc get csinode <node> -o yaml`. Check `oc get co,mcp`
+  for stalled or degraded ClusterOperators and MachineConfigPools.
+- Watch the migration's `WorkloadMigrated`, `SourceCleaned`, and `Ready`
+  conditions. Check that required workloads reschedule during source-worker
+  drain; the normal final cluster checks do not assert readiness of every
+  workload. A successful run records `Ready=True` and `status.completionTime`
+  while the worker taint is still present.
+- If a required Pod is missing, check its DaemonSet events and tolerations.
+  For a Pending Pod, use `oc describe pod` to capture scheduling events and
+  distinguish an untolerated taint from another rollout blocker. Leave the
+  fence in place while collecting the result. Check these signals even if a
+  target Node never becomes Ready.
+- Repeat the registration and component checks on a replacement target worker
+  created by the same MachineSet.
 
 ## 3. API and controller ownership
 
@@ -330,6 +414,11 @@ for an unrecoverable conflict.
   configuration containing both vCenters. Recheck whenever the storage
   workflow reaches this condition, even after it was `True`. Real-cluster
   attach and remount tests remain in the precopy and handoff checklist.
+- [ ] During `Planning`, check [source vCenter topology](#source-vcenter-topology-before-adding-the-target)
+  using the CSI identity and the categories the two-vCenter configuration
+  will use. Test a non-zonal source with missing tags and an empty inventory,
+  and a zonal source with correct, mismatched, or unreadable tags. Recheck
+  before applying the configuration in `Running`.
 - [x] Implement site labeling and verification by vCenter in shared worker
   preparation. Add a registration taint and verify the fence on replacement.
   Test conflicting site ownership and workloads with broad tolerations.

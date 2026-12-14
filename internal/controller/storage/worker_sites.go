@@ -56,6 +56,11 @@ func (s *StorageController) EnsureWorkerSites(ctx context.Context, sourceServer 
 	targetsLinked := true
 	for i := range machines.Items {
 		machine := &machines.Items[i]
+		switch machine.Labels["machine.openshift.io/cluster-api-machine-role"] {
+		case "master", "control-plane":
+			// CPMS replacements do not use a worker MachineSet or its fence.
+			continue
+		}
 		site, target, err := s.storageMachineSite(machine, sourceServer)
 		if err != nil {
 			return false, err
