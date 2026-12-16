@@ -842,6 +842,17 @@ func (r *VmwareCloudFoundationMigrationReconciler) ensureMultiSiteConfigured(ctx
 	}
 
 	if !waitingForPods {
+		infraMgr := openshift.NewInfrastructureManager(r.ConfigClient)
+		infra, err := infraMgr.Get(ctx)
+		if err != nil {
+			return ctrl.Result{}, fmt.Errorf("getting infrastructure: %w", err)
+		}
+		if migration.Spec.MigrateStorage {
+			if err := r.StorageController.ForMigration(migration).CheckSourceTopology(ctx, infra); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+
 		util.SetCondition(migration, condType, metav1.ConditionFalse, migrationv1alpha1.ReasonProgressing, "Configuring multi-site vCenter")
 
 		sm := openshift.NewSecretManager(r.KubeClient)
@@ -872,12 +883,6 @@ func (r *VmwareCloudFoundationMigrationReconciler) ensureMultiSiteConfigured(ctx
 		log.V(1).Info("target vCenter credentials added to vsphere-creds")
 
 		util.SetCondition(migration, condType, metav1.ConditionFalse, migrationv1alpha1.ReasonProgressing, "Updating Infrastructure")
-		infraMgr := openshift.NewInfrastructureManager(r.ConfigClient)
-		infra, err := infraMgr.Get(ctx)
-		if err != nil {
-			return ctrl.Result{}, fmt.Errorf("getting infrastructure: %w", err)
-		}
-
 		if _, err := infraMgr.AddTargetVCenter(ctx, infra, migration.Spec.FailureDomains); err != nil {
 			return ctrl.Result{}, fmt.Errorf("adding target vCenter to infrastructure: %w", err)
 		}

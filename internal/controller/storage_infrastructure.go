@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -13,7 +12,6 @@ import (
 	"time"
 
 	configv1 "github.com/openshift/api/config/v1"
-	"gopkg.in/gcfg.v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -29,8 +27,8 @@ import (
 )
 
 const (
-	csiDriverNamespace  = "openshift-cluster-csi-drivers"
-	csiConfigSecret     = "vsphere-csi-config-secret"
+	csiDriverNamespace  = openshift.CSIDriverNamespace
+	csiConfigSecret     = openshift.VSphereCSIConfigSecretName
 	reasonWaitingForCSI = "WaitingForStorageCSI"
 )
 
@@ -126,12 +124,8 @@ func (r *VmwareCloudFoundationMigrationReconciler) checkStorageCSIDriverConfig(c
 	if err != nil {
 		return "", fmt.Errorf("reading vSphere CSI configuration Secret: %w", err)
 	}
-	var config struct {
-		VirtualCenter map[string]*struct{ User, Password string }
-	}
-	// Ignore fields unrelated to vCenter login. Do not publish parser errors
-	// because the configuration includes credentials.
-	if err := gcfg.FatalOnly(gcfg.ReadInto(&config, bytes.NewReader(secret.Data["cloud.conf"]))); err != nil {
+	config, err := openshift.ParseVSphereCSIConfig(secret.Data["cloud.conf"])
+	if err != nil {
 		return "Waiting for a valid vSphere CSI configuration", nil
 	}
 	for _, server := range servers {

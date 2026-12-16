@@ -107,14 +107,12 @@ Without being too verbose following is plan details about how CNS migration of v
 
 7. The customer stops all consumers, suspends mechanisms that could recreate writers, and sets `spec.actions.finalCopyApproved: true` in `StorageWorkloadMigration` object. VMO independently verifies quiescence and attachments before the authoritative final copy.
 
-8. VMO copies every inventoried, supported vSphere-backed PVC in the namespace,
-   checks that namespace again after final copy, releases transfer Pods and
-   attachments, and rebinds the original PVC names to target PVs. It verifies
-   the namespace and its target bindings again after cutover. At this point all the
-   data from source vCenter should have been copied to target vCenter. VMO **does not**
-   automatically resume customer workloads, because we do not *know* if scheduling constraints of
-   existing workloads/operators match the new vCenter's failure-domain. That is why - VMO simply
-   sets `StorageWorkloadMigration` object in `AwaitingPlacementUpdate` state.
+8. VMO performs and verifies the final copy of every inventoried, supported
+   vSphere-backed PVC while the namespace remains quiesced. Only after all
+   copies are verified does VMO release the transfer Pods and attachments and
+   rebind the original PVC names to target PVs. It checks the target bindings
+   after cutover, then reports `AwaitingPlacementUpdate` and waits for the
+   customer to update placement.
 
 9. At `AwaitingPlacementUpdate`, the customer adds the published target-site constraint to the Namespace's `openshift.io/node-selector`, preserving unrelated constraints. For example:
 
@@ -169,6 +167,8 @@ spec:
     # Volume mover used to copy data (see "Volume movers"). Defaults to Auto.
     # this exists to support CnsRelocateVolume in future
     dataMigrationStrategy: <Auto|Rsync>
+    # Optional; default chosen through workload contention testing.
+    bandwidthLimitMiBPerSecond: <positive integer>
     # optional
     storageClassMapping: 
       - source: thin-csi
@@ -229,7 +229,7 @@ Following is tentative API of various migration phases recorded in `StorageWorkl
 | `PreparingTargets` | The volume mover prepares and VMO verifies target volumes and target ownership. |
 | `PreCopying` | The volume mover runs optional, non-authoritative seed copies. Skipped if the mover does not support precopy. |
 | `AwaitingQuiesce` | VMO waits for the customer to stop all consumers and approve the final copy. |
-| `FinalCopying` | VMO verifies quiescence and the volume mover runs the authoritative copies. |
+| `FinalCopying` | VMO verifies quiescence, runs the authoritative copies, and checks data integrity before cutover. |
 | `CuttingOver` | The volume mover releases its attachments and VMO rebinds the original PVC names to the target PVs. |
 | `AwaitingPlacementUpdate` | VMO waits for the customer to add the published target-site selector to the Namespace. |
 | `ReadyForResume` | Storage and placement are ready and VMO asks the customer to resume the workloads. |
@@ -361,6 +361,8 @@ type VolumeMover interface {
 	Prepare(ctx context.Context, vc *migrationv1alpha1.VolumeCopy) (StepResult, error)
 	PreCopy(ctx context.Context, vc *migrationv1alpha1.VolumeCopy) (StepResult, error)
 	FinalCopy(ctx context.Context, vc *migrationv1alpha1.VolumeCopy) (StepResult, error)
+	// Verify reports data-integrity evidence for the completed final copy.
+	Verify(ctx context.Context, vc *migrationv1alpha1.VolumeCopy) (StepResult, error)
 	// Release removes mover-owned Pods and attachments before cutover.
 	Release(ctx context.Context, vc *migrationv1alpha1.VolumeCopy) (StepResult, error)
 	// TargetVolume returns the target volume handle, capacity, and node affinity used by cutover.
@@ -375,16 +377,69 @@ type MoverCapabilities struct {
 }
 ```
 
-When using `CnsRelocateVolume` , there isn't precopy, so after customer set VCFM object to `Running` from `Planning`, they should wait for `AwaitingQuiesce` state in `StorageWorkloadMigration` object and then take down their workloads (same as rsync flow) and then set `finalCopyApproved` in `StorageWorkloadMigration` object.
+In the proposed `CnsRelocateVolume` flow, VMO would skip precopy. After the
+customer sets the migration to `Running`, they would wait for
+`StorageWorkloadMigration` to report `AwaitingQuiesce`, stop their workloads,
+and set `spec.actions.finalCopyApproved`, as in the rsync flow. Relocation
+consumes the source volume, so VMO could not roll back by rebinding the
+original source volume after relocation.
 
-In this case though - a revert to older data will not be possible because `CnsRelocateVolume` deletes the data from source datastore.
+#### Transfer admission and verification
 
+The VMO migration reconciler grants reservations against one budget shared by
+all namespaces in the migration. The `VolumeCopy` reconciler starts a pass
+only with its reservation, reconciles the mover, and records the result. The
+`StorageWorkloadMigration` reconciler rechecks the namespace and gates PVC
+rebinding on those results.
+
+- **Before starting a pass:** Allow one active transfer across the
+  migration. Planning must resolve a finite per-transfer bandwidth cap, and
+  the rsync mover must apply it. The same budget covers online precopy, final
+  copy, and verification reads; final copy and verification take priority over
+  new precopies. Persist each reservation against the copy UID and pass ID
+  before enabling transfer I/O. On restart, recover reservations and check
+  their recorded resources. Release a slot only when its processes are
+  confirmed stopped or fenced. A waiting copy reports why in status.
+- **Before rebinding PVCs:** After rsync finishes, compare the quiesced source
+  and target through read-only mounts. Verify file contents by checksum and
+  compare the paths and filesystem metadata the mover is required to
+  preserve. Record the outcome in operator-owned `VolumeCopy.status`, tied to
+  the final pass ID and both PVC/PV identities and volume handles. A
+  successful rsync exit alone is insufficient. Missing, stale, or mismatched
+  results block cutover for the namespace. Keep the volumes and checkpoints
+  for retry. Before honoring final-copy approval, VMO must fence new workload
+  mounts of the planned claims and check that existing writers are gone.
+  Keep the fence through rebinding and placement validation. Block progress
+  where VMO cannot establish quiescence, including volumes with unmanaged
+  writers. A new pass, changed volume identity, or loss of quiescence
+  invalidates verification. Recheck quiescence and identities before
+  rebinding; customer application validation still happens after resume.
+
+A future source-consuming mover such as `CnsRelocateVolume` would need an
+equivalent verification and recovery design before VMO can admit it.
 
 ### Risks and Mitigations
 
 - The vSphere and OpenShift configuration matrix is large and difficult to test
   exhaustively.
 - Recovering or resuming migration after errors may be difficult.
+- A transfer can produce an incomplete or corrupted target. Cutover requires
+  successful verification of every volume in the namespace.
+- Long-running copies and checksum scans can contend with production
+  workloads. Bound concurrent I/O and throttle rsync traffic as described
+  above. The bandwidth cap does not bound datastore I/O; exercise production
+  workload contention when choosing the defaults.
+- Before enabling transfer Pods, VMO maintainers will request an OpenShift
+  Product Security review of the CRDs, approval permissions, and transfer Pod
+  configuration. Reserve `VolumeCopy` writes and migration status writes for
+  VMO, and keep approvals restricted to authorized migration administrators.
+  If approvals are delegated, admission must restrict edits to
+  `StorageWorkloadMigration.spec.actions`; RBAC alone cannot do this.
+  Require read-only source mounts, a dedicated ServiceAccount with the
+  minimum SCC privileges, and authenticated, encrypted transport with
+  per-pass credentials. Verify that namespace users cannot take over the
+  transfer identity, Pods, credentials, or endpoints under OpenShift
+  admission and NetworkPolicy.
 
 VMO records PVC/PV UIDs and volume handles, revalidates inventory when entering
 `Running` and before disruptive transitions, and requires Planning again for new

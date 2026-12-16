@@ -239,6 +239,14 @@ func (s *StorageController) EnsureStoragePlanned(ctx context.Context) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 
+	if migration.Status.StartTime == nil {
+		if err := s.CheckSourceTopology(ctx, in.Infrastructure); err != nil {
+			plan.Blockers = append(plan.Blockers, migrationv1alpha1.StorageWorkloadMigrationBlocker{
+				Reason: "SourceTopologyUnavailable", Message: err.Error(),
+			})
+		}
+	}
+
 	summary, err := s.writeNamespacePlans(ctx, plan, in.Pods)
 	if err != nil {
 		return ctrl.Result{}, err

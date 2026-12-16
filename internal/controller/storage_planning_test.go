@@ -137,6 +137,7 @@ func planningFixture(t interface {
 func newFixtureStorageController(r *VmwareCloudFoundationMigrationReconciler, reader storage.TargetReader) *storage.StorageController {
 	s := storage.NewStorageController(r.Client, r.APIReader, r.KubeClient, r.ConfigClient, r.MachineClient, r.DynamicClient, r.Recorder)
 	s.TargetReader = reader
+	s.SourceTopologyCheck = func(context.Context, []configv1.VSpherePlatformFailureDomainSpec) error { return nil }
 	return s
 }
 
@@ -622,6 +623,10 @@ func (f *fakeStorageMigration) EnsureStoragePlanned(ctx context.Context) (ctrl.R
 		return f.ensureFunc(ctx, f.migration)
 	}
 	return ctrl.Result{}, nil
+}
+
+func (f *fakeStorageMigration) CheckSourceTopology(context.Context, *configv1.Infrastructure) error {
+	panic("unexpected source topology check")
 }
 
 func (f *fakeStorageMigration) DeleteStaleStoragePlans(context.Context, *storageplan.Plan) error {

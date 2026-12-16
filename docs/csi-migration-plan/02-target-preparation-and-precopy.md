@@ -47,8 +47,10 @@ and `openshift-zone`. Check source topology even when Planning finds no PVCs:
 CSI initializes topology before servicing volume requests.
 
 During `Planning`, use the CSI vCenter identity to verify that the source
-nodes' inventory resolves to the expected values for the categories the
-two-vCenter configuration will use, including defaults.
+compute clusters' hosts resolve to the expected region and zone. With multiple
+failure domains in Infrastructure, the CSI Operator uses `openshift-region`
+and `openshift-zone` even if the single-vCenter CSI configuration has no
+topology categories.
 
 - **Non-zonal source:** The required tags may be absent. If the effective CSI
   configuration uses `openshift-region` and `openshift-zone`, have the
@@ -60,6 +62,11 @@ two-vCenter configuration will use, including defaults.
   domains and CSI can read them. A healthy single-vCenter driver alone
   does not prove that the categories used after the transition resolve
   correctly. Report missing, mismatched, or unreadable tags as blockers.
+- **Legacy Infrastructure without a source failure domain:** Preflight
+  blocks before resolving the source-to-target mapping. Configure the source
+  failure domain in `Infrastructure/cluster` for the actual source vCenter,
+  datacenter, compute cluster, region, and zone before retrying. Adding tags
+  alone does not supply that mapping.
 
 Keep Planning read-only and report the affected vCenter, inventory object,
 and expected category and value. Recheck immediately before applying the
@@ -186,8 +193,11 @@ oc get nodes --watch-only --output-watch-events -o json |
 The existing [VCFM API](../../api/v1alpha1/vmwarecloudfoundationmigration_types.go)
 already has `migrateStorage`, `failureDomainMappings`,
 `storage.storageClassMapping`, and `storage.dataMigrationStrategy` (`Auto`
-or `Rsync`). Reuse these inputs. Changes in `Running` must not redirect an
-in-flight copy.
+or `Rsync`). Reuse these inputs. The
+[transfer policy](../plans/csi-volume-migration-plan.md#transfer-admission-and-verification)
+adds a per-transfer `storage.bandwidthLimitMiBPerSecond`. Resolve and
+validate the cap in Planning. Changes in `Running` must not alter the policy
+or redirect an in-flight copy.
 
 - **SWM (namespace progress).** The [SWM API](../../api/v1alpha1/storageworkloadmigration_types.go)
   accepts `Planning`, `PreparingTargets`, `PreCopying`, `AwaitingQuiesce`,
@@ -291,15 +301,18 @@ register a `CnsRelocateVolume` mover in this phase.
 
 ### Transfer access
 
-Before enabling rsync, define a dedicated transfer ServiceAccount and the
-minimum OpenShift SCC permissions it needs. Ordinary tenant Pods must
-not be able to use those elevated permissions. Establish which UID/GID,
-SELinux, `fsGroup`, root-squash, and filesystem metadata behaviors the
-mover supports. Never change source ownership or relabel the source to
-make a read work. Require authenticated transport with credentials scoped
-to the pass and its endpoints; account for namespace NetworkPolicy rather
-than bypassing it. Verify the contract under real OpenShift admission
-with private files and a default-deny NetworkPolicy. If the mover cannot
+Before enabling rsync, complete the
+[security review](../plans/csi-volume-migration-plan.md#risks-and-mitigations)
+and define a dedicated transfer ServiceAccount with the minimum OpenShift
+SCC permissions it needs. Ordinary tenant users must not be able to create
+Pods that use those elevated permissions or take over transfer resources.
+Establish which UID/GID, SELinux, `fsGroup`, root-squash, and filesystem
+metadata behaviors the mover supports. Never change source ownership or
+relabel the source to make a read work. Require authenticated, encrypted
+transport with credentials scoped to the pass and its endpoints; account
+for namespace NetworkPolicy rather than bypassing it. Verify the contract
+under real OpenShift admission with private files and a default-deny
+NetworkPolicy. If the mover cannot
 perform the eventual authoritative copy, its capabilities must not allow
 that configuration in Phase 01. A seed skip only covers cases where the
 online pass is unsafe or unsupported.
@@ -346,8 +359,13 @@ Once **all** targets in an SWM are verified, enter `PreCopying` if any
 volume is eligible. Recheck free capacity per target datastore across the
 migration before starting a pass, accounting for already provisioned targets
 without counting their allocation twice. Insufficient capacity remains a
-reported wait. Limit concurrent senders and receivers to bound load on live
-applications.
+reported wait. Require a reservation from the migration reconciler before
+enabling any sender or receiver for transfer I/O. The budget is one
+active transfer across the migration, with a slot covering both ends of the
+pass. Associate the reservation with the copy UID and pass ID, and apply
+the planned rsync bandwidth cap. If no slot is available, leave the copy
+pending and report why in status. Recover reservations on restart; release
+them only after the associated processes are confirmed stopped or fenced.
 
 Set read-only at both the sender's PVC volume source and container mount
 before creating the Pod. Write only to the verified temporary target via
@@ -414,11 +432,11 @@ for an unrecoverable conflict.
   configuration containing both vCenters. Recheck whenever the storage
   workflow reaches this condition, even after it was `True`. Real-cluster
   attach and remount tests remain in the precopy and handoff checklist.
-- [ ] During `Planning`, check [source vCenter topology](#source-vcenter-topology-before-adding-the-target)
+- [x] During `Planning`, check [source vCenter topology](#source-vcenter-topology-before-adding-the-target)
   using the CSI identity and the categories the two-vCenter configuration
-  will use. Test a non-zonal source with missing tags and an empty inventory,
-  and a zonal source with correct, mismatched, or unreadable tags. Recheck
-  before applying the configuration in `Running`.
+  will use. Cover a legacy Infrastructure with no source failure domain,
+  an untagged source with no PVs or PVCs, and correct, mismatched, or
+  unreadable tags. Recheck before applying the configuration in `Running`.
 - [x] Implement site labeling and verification by vCenter in shared worker
   preparation. Add a registration taint and verify the fence on replacement.
   Test conflicting site ownership and workloads with broad tolerations.
@@ -460,14 +478,18 @@ for an unrecoverable conflict.
 - [ ] Test retries after each resource creation and after binding but before
   status persistence, including receiver replacement. Reject wrong vCenter,
   domain, policy, capacity, handle, or owner without enabling writes.
-- [ ] Verify the transfer SA/SCC, metadata behavior, and authenticated
-  transport under real OpenShift admission with private files and a
-  default-deny NetworkPolicy.
+- [ ] Complete the CRD and transfer Pod security review. Test approval and
+  transfer resource access, the transfer SA/SCC, metadata behavior, and
+  authenticated, encrypted transport under real OpenShift admission with
+  private files and a default-deny NetworkPolicy.
 
 ### Precopy and customer handoff ([§6](#6-seed-copies-and-hand-off-the-namespace))
 
-- [ ] Implement safe reader placement, capacity rechecks, concurrency limits,
-  rsync `PreCopy`, pass recovery and explicit skip results.
+- [ ] Implement safe reader placement, capacity rechecks, rsync `PreCopy`,
+  pass recovery, and explicit skip results.
+- [ ] Implement the shared transfer budget and rsync bandwidth cap. Queue
+  passes in multiple namespaces and restart with an active pass; verify the
+  cap is applied and no extra pass starts while the reservation is held.
 - [ ] Drive each SWM to `AwaitingQuiesce` only on the per-volume evidence
   above; expose progress and failures on SWM and VolumeCopy status.
 - [ ] Test RWO co-location and app Pod replacement mid-pass, RWOP skip,

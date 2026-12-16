@@ -131,6 +131,7 @@ func storageFixture(t *testing.T) (*StorageController, *migrationv1alpha1.Vmware
 	})
 	s := NewStorageController(c, nil, kubeClient, configClient, nil, dynClient, events.NewFakeRecorder(100))
 	s.TargetReader = &fakeTargetReader{freeSpace: 1 << 50}
+	s.SourceTopologyCheck = func(context.Context, []configv1.VSpherePlatformFailureDomainSpec) error { return nil }
 	s.migration = m
 	return s, m
 }

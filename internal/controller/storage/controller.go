@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 
+	configv1 "github.com/openshift/api/config/v1"
 	machinev1beta1 "github.com/openshift/api/machine/v1beta1"
 	configclient "github.com/openshift/client-go/config/clientset/versioned"
 	machineclient "github.com/openshift/client-go/machine/clientset/versioned"
@@ -41,6 +42,10 @@ type MigrationController interface {
 	// (StorageWorkloadMigration resources) and updates ConditionStoragePlanned.
 	EnsureStoragePlanned(ctx context.Context) (ctrl.Result, error)
 
+	// CheckSourceTopology verifies that CSI can resolve the source inventory's
+	// topology before applying the two-vCenter configuration.
+	CheckSourceTopology(ctx context.Context, infra *configv1.Infrastructure) error
+
 	// DeleteStaleStoragePlans deletes planning records not covered by plan.
 	// A nil plan removes all planning records owned by this migration or its predecessors.
 	DeleteStaleStoragePlans(ctx context.Context, plan *storageplan.Plan) error
@@ -75,6 +80,9 @@ type StorageController struct {
 	// TargetReader reads target datastores and storage policies for planning.
 	// When nil, each pass connects to the target vCenters in the migration spec.
 	TargetReader TargetReader
+	// SourceTopologyCheck overrides the live check of source topology using the
+	// vSphere CSI identity when supplied.
+	SourceTopologyCheck func(context.Context, []configv1.VSpherePlatformFailureDomainSpec) error
 
 	migration *migrationv1alpha1.VmwareCloudFoundationMigration
 }

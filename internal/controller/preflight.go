@@ -108,17 +108,18 @@ func (r *VmwareCloudFoundationMigrationReconciler) validateMigrationFailureDomai
 	if err != nil {
 		return nil, fmt.Errorf("getting infrastructure for failure domain validation: %w", err)
 	}
-	if infra.Spec.PlatformSpec.VSphere != nil {
-		if err := validateFailureDomainTypes(infra.Spec.PlatformSpec.VSphere.FailureDomains); err != nil {
+	var sourceFDs []configv1.VSpherePlatformFailureDomainSpec
+	if platform := infra.Spec.PlatformSpec.VSphere; platform != nil {
+		sourceFDs = platform.FailureDomains
+		if err := validateFailureDomainTypes(sourceFDs); err != nil {
 			return nil, fmt.Errorf("validating source failure domains: %w", err)
 		}
 	}
+	if migration.Spec.MigrateStorage && len(sourceFDs) == 0 {
+		return nil, fmt.Errorf("no source vSphere failure domain in Infrastructure/cluster; configure spec.platformSpec.vsphere.failureDomains and the source vCenter before migrating")
+	}
 	if err := validateSourceVCenterCount(infra); err != nil {
 		return nil, err
-	}
-	var sourceFDs []configv1.VSpherePlatformFailureDomainSpec
-	if infra.Spec.PlatformSpec.VSphere != nil {
-		sourceFDs = infra.Spec.PlatformSpec.VSphere.FailureDomains
 	}
 	if err := validateSourceFDTopologyDisjoint(sourceFDs); err != nil {
 		return nil, err

@@ -230,6 +230,9 @@ not on individual volumes:
   not exactly `openshift-zone` and `openshift-region` (either order).
 - `TargetTopologyOverlapsSource`: a target shares both region and zone
   with a source failure domain.
+- `SourceTopologyUnavailable`: the source inventory does not resolve to the
+  region and zone declared in Infrastructure using the CSI credentials.
+  This check also runs with no PVs or PVCs.
 - `StorageClassMappingTargetMissing`: a target named in
   `spec.storage.storageClassMapping` does not exist, even if no inventoried
   volume currently uses the corresponding source class.
